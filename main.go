@@ -93,7 +93,7 @@ func main() {
 	}
 
 	if err := setupDB(ctx, fmt.Sprintf("file:%s", *dbPath)); err != nil {
-		panic(err)
+		fatal(err)
 	}
 	defer db.Close()
 
