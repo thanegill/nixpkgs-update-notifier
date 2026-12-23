@@ -7,6 +7,36 @@ A Matrix bot that allows you to subscribe to build failures for [nixpkgs-update]
 
 Message the bot at `@nixpkgs-update-notify-bot:matrix.org` ([link](https://matrix.to/#/@nixpkgs-update-notify-bot:matrix.org)) and type `help` to see a list of commands.
 
+## Email and other services
+
+Instead of (or in addition to) Matrix, you can run your own instance that notifies you via any service that [apprise-go](https://github.com/unraid/apprise-go) supports, e.g. by email:
+
+```console
+$ cat apprise-url
+mailtos://user%40example.org:password@smtp.example.org?mode=ssl&from=bot@example.org&to=me@example.org
+$ nixpkgs-update-notifier -apprise.url-file apprise-url -apprise.follow my-github-handle -apprise.packages foo,python3Packages.bar
+```
+
+The URL is described in the [Apprise documentation](https://appriseit.com/services/email/). `mode` is `ssl` (port 465) or `starttls` (port 587), and special characters in the user name and password have to be percent-encoded. As it contains a password, the URL is only read from a file, or from the environment variable `NIXPKGS_UPDATE_NOTIFIER_APPRISE_URL`.
+
+- All failures found in a run are sent as one message. Use `-apprise.digest 168h` to send at most one per week.
+- As with Matrix, you are only notified about logs that are newer than your subscription.
+- If sending fails, it is tried again on the next run (see `-timers.check-errors`).
+- `-apprise.test` sends a test message.
+- `-apprise.dry-run` prints a message with all packages that are currently failing, instead of sending it.
+
+With the NixOS module:
+
+```nix
+services.nixpkgs-update-notifier = {
+  enable = true;
+  apprise = {
+    urlFile = "/run/secrets/apprise-url";
+    follow = "my-github-handle";
+  };
+};
+```
+
 ## Moving parts
 
 ### nixpkgs-update log page
@@ -35,7 +65,7 @@ A brotli-compressed JSON file published with each nixos-unstable channel update.
 }
 ```
 
-This is used exclusively by the `follow` command to look up all packages maintained by a given GitHub handle. Unlike the log page, attr paths here are **denormalized** (e.g. `python312Packages`). The bot normalizes them before storing subscriptions so they match the log page's naming.
+This is used exclusively by the `follow` command and `-apprise.follow` to look up all packages maintained by a given GitHub handle. Unlike the log page, attr paths here are **denormalized** (e.g. `python312Packages`). The bot normalizes them before storing subscriptions so they match the log page's naming.
 
 ## Limitations
 
