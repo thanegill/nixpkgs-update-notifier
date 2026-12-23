@@ -121,6 +121,11 @@ func TestParseExcerpt(t *testing.T) {
 			expected: strings.Repeat("é", excerptLineLength) + "...",
 		},
 		{
+			name:     "invisible characters",
+			body:     "abc \u202egnp.exe\u200b\u2028x\ty\u0085\n",
+			expected: "abc gnp.exex\ty",
+		},
+		{
 			name:     "invalid utf-8",
 			body:     "a\xffb",
 			expected: "a?b",
@@ -138,5 +143,17 @@ func TestParseExcerpt(t *testing.T) {
 				t.Errorf("expected: %q; got: %q", v.expected, got)
 			}
 		})
+	}
+}
+
+func TestNewFailure_HostileVersion(t *testing.T) {
+	for version, expected := range map[string]string{
+		"1\x1b]0;x\x07\u202e2":    "1]0;x2",
+		strings.Repeat("9", 1000): strings.Repeat("9", versionLength) + "...",
+	} {
+		f := newFailure("foo", buildLog{body: []byte("+  version = \"" + version + "\";\n")})
+		if f.version != expected {
+			t.Errorf("expected: %q; got: %q", expected, f.version)
+		}
 	}
 }

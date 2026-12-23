@@ -9,6 +9,7 @@ import (
 const (
 	excerptLines      = 10
 	excerptLineLength = 200
+	versionLength     = 50
 )
 
 var (
@@ -36,7 +37,7 @@ func newFailure(attrPath string, log buildLog) failure {
 		attrPath: attrPath,
 		date:     log.date,
 		url:      logURL(attrPath, log.date),
-		version:  parseVersion(log.body),
+		version:  cleanLine(parseVersion(log.body), versionLength),
 		excerpt:  parseExcerpt(log.body),
 	}
 }
@@ -60,22 +61,31 @@ func parseExcerpt(body []byte) string {
 
 	var lines []string
 	for line := range strings.Lines(text) {
-		line = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) && r != '\t' {
-				return -1
-			}
-			return r
-		}, line)
-		line = strings.TrimRight(line, " \t")
-
+		line = cleanLine(line, excerptLineLength)
 		if line == "" || strings.HasPrefix(line, "@nix {") {
 			continue
-		}
-		if runes := []rune(line); len(runes) > excerptLineLength {
-			line = string(runes[:excerptLineLength]) + "..."
 		}
 		lines = append(lines, line)
 	}
 
 	return strings.Join(lines[max(0, len(lines)-excerptLines):], "\n")
+}
+
+// cleanLine makes a line of a log safe to show, and limits its length.
+//
+// Besides control characters, it removes invisible ones that e.g. change the direction of the text.
+func cleanLine(line string, length int) string {
+	line = strings.Map(func(r rune) rune {
+		if r != '\t' && (unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)) {
+			return -1
+		}
+		return r
+	}, line)
+	line = strings.TrimRight(line, " \t")
+
+	if runes := []rune(line); len(runes) > length {
+		line = string(runes[:length]) + "..."
+	}
+
+	return line
 }
