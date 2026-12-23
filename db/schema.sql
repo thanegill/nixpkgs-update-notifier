@@ -18,3 +18,12 @@ CREATE TRIGGER IF NOT EXISTS ensure_packages_last_visited_set BEFORE INSERT ON s
         RAISE(ABORT, 'Insert aborted: last_visited is NULL')
       END;
   END;
+
+CREATE TABLE IF NOT EXISTS apprise_queue (
+  attr_path TEXT NOT NULL,
+  log_date TEXT NOT NULL,
+  url TEXT NOT NULL,
+  version TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  PRIMARY KEY (attr_path, log_date)
+) STRICT;

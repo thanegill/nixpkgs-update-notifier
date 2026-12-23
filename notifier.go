@@ -12,19 +12,29 @@ import (
 type notifier interface {
 	// notify is called once for each new failure.
 	notify(context.Context, failure)
+	// flush is called at the end of each run, for notifiers that send all failures at once.
+	flush(context.Context)
 }
 
 // Populated by main, according to which notifiers are configured.
 var notifiers []notifier
 
+func flushNotifiers(ctx context.Context) {
+	for _, n := range notifiers {
+		n.flush(ctx)
+	}
+}
+
 // matrixNotifier sends each failure to the Matrix rooms that are subscribed to the package.
 type matrixNotifier struct{}
+
+func (matrixNotifier) flush(context.Context) {}
 
 func (matrixNotifier) notify(ctx context.Context, f failure) {
 	// - find all subscribers for package
 	// - send message in respective room
 	// - if we're not in that room, drop from db of subs?
-	rows, err := clients.db.QueryContext(ctx, "SELECT roomid FROM subscriptions WHERE attr_path = ?", f.attrPath)
+	rows, err := clients.db.QueryContext(ctx, "SELECT roomid FROM subscriptions WHERE attr_path = ? AND roomid <> ?", f.attrPath, appriseRoomID)
 	if err != nil {
 		panic(err)
 	}

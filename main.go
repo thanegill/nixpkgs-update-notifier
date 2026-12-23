@@ -24,7 +24,7 @@ import (
 )
 
 var matrixHomeserver = flag.String("matrix.homeserver", "matrix.org", "Matrix homeserver for the bot account")
-var matrixUsername = flag.String("matrix.username", "", "Matrix bot username")
+var matrixUsername = flag.String("matrix.username", "", "Matrix bot username (default: don't connect to Matrix)")
 
 var mainURL = flag.String("url", "https://nixpkgs-update-logs.nix-community.org", "Webpage with logs")
 var dbPath = flag.String("db", "data.db", "Path to the DB file")
@@ -81,18 +81,40 @@ func main() {
 	setupLogger()
 
 	ctx := context.Background()
+
+	if *appriseTest {
+		if err := sendAppriseTest(); err != nil {
+			fatal(err)
+		}
+
+		return
+	}
+
+	if n, err := setupApprise(); err != nil {
+		fatal(err)
+	} else if n != nil {
+		notifiers = append(notifiers, n)
+	}
+	if *matrixUsername != "" {
+		notifiers = append(notifiers, matrixNotifier{})
+	}
+	if len(notifiers) == 0 {
+		fatal(errors.New("no notifications configured: set -matrix.username, or an Apprise URL"))
+	}
+
 	if err := setupDB(ctx, fmt.Sprintf("file:%s", *dbPath)); err != nil {
 		panic(err)
 	}
 	defer clients.db.Close()
 
-	clients.matrix = setupMatrix()
-	notifiers = append(notifiers, matrixNotifier{})
-	go func() {
-		if err := clients.matrix.Sync(); err != nil {
-			panic(err)
-		}
-	}()
+	if *matrixUsername != "" {
+		clients.matrix = setupMatrix()
+		go func() {
+			if err := clients.matrix.Sync(); err != nil {
+				panic(err)
+			}
+		}()
+	}
 
 	updateTicker := time.NewTicker(*checkErrorsTickerOpt)
 	optimizeTicker := time.NewTicker(24 * time.Hour)
@@ -113,16 +135,14 @@ func main() {
 
 	slog.Info("initialized", "delay", checkErrorsTickerOpt)
 
-	storeAttrPaths(ctx, *mainURL)
-	updateSubs(ctx)
 	fetchPackagesJSON(ctx)
+	checkErrors(ctx)
 
 	for {
 		select {
 		case <-updateTicker.C:
 			slog.Info("new ticker run")
-			storeAttrPaths(ctx, *mainURL)
-			updateSubs(ctx)
+			checkErrors(ctx)
 		case <-jsonTicker.C:
 			// NOTE: in theory, this could be done in a goroutine, but in practice,
 			// the program is idling so often that it's not really necessary.
@@ -134,6 +154,15 @@ func main() {
 			}
 		}
 	}
+}
+
+func checkErrors(ctx context.Context) {
+	storeAttrPaths(ctx, *mainURL)
+	updateSubs(ctx)
+	if *appriseFollow != "" || *apprisePackages != "" {
+		syncAppriseSubs(ctx)
+	}
+	flushNotifiers(ctx)
 }
 
 // scrapes the main page, saving package names to db

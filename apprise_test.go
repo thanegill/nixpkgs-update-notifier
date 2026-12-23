@@ -1,0 +1,467 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/id"
+)
+
+// setFlag sets a flag for the duration of a test.
+func setFlag[T any](t *testing.T, flag *T, value T) {
+	t.Helper()
+
+	prev := *flag
+	*flag = value
+	t.Cleanup(func() { *flag = prev })
+}
+
+// stubLogs makes every package have the log that is returned by latest.
+func stubLogs(latest func(ap string) buildLog) {
+	attrPath := func(url string) string { return strings.TrimPrefix(url, *mainURL+"/") }
+
+	h = handlers{
+		logFetcher: func(ctx context.Context, url string) (buildLog, error) {
+			return latest(attrPath(url)), nil
+		},
+		dateFetcher: func(ctx context.Context, url string) (string, error) {
+			return latest(attrPath(url)).date, nil
+		},
+		sender: testSender,
+	}
+}
+
+func appriseSubs() (aps []string) {
+	rows, err := clients.db.Query("SELECT attr_path FROM subscriptions WHERE roomid = ? ORDER BY attr_path", appriseRoomID)
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var ap string
+		if err := rows.Scan(&ap); err != nil {
+			panic(err)
+		}
+		aps = append(aps, ap)
+	}
+
+	return aps
+}
+
+func TestAppriseNotifier(t *testing.T) {
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+
+	logs := map[string]buildLog{
+		"foo": {date: "2000-01-01", failed: true},
+		"bar": {date: "2000-01-01", failed: true},
+		"baz": {date: "2000-01-01", failed: true},
+	}
+	stubLogs(func(ap string) buildLog { return logs[ap] })
+
+	var matrixSent []string
+	h.sender = func(ctx context.Context, text string, room id.RoomID) (*mautrix.RespSendEvent, error) {
+		matrixSent = append(matrixSent, room.String())
+		return nil, nil
+	}
+
+	var sent []string
+	var sendErr error
+	useNotifiers(t, matrixNotifier{}, appriseNotifier{send: func(title, body string) error {
+		sent = append(sent, title+"\n"+body)
+		return sendErr
+	}})
+
+	addPackages("foo", "bar", "baz")
+	setFlag(t, apprisePackages, "foo, bar")
+	syncAppriseSubs(ctx)
+	// Only subscribed to via Matrix
+	sub("baz")
+
+	run := func() {
+		sent = nil
+		matrixSent = nil
+		updateSubs(ctx)
+		flushNotifiers(ctx)
+	}
+
+	body, err := os.ReadFile("testdata/logs/build-failure.txt")
+	if err != nil {
+		panic(err)
+	}
+
+	// NOTE: each of these steps depends on the previous ones.
+	t.Run("failures that predate the subscription", func(t *testing.T) {
+		run()
+
+		if len(sent) != 0 {
+			t.Errorf("expected no messages, got: %q", sent)
+		}
+	})
+
+	t.Run("new failures are sent as one message", func(t *testing.T) {
+		for ap := range logs {
+			logs[ap] = buildLog{date: "2000-01-02", failed: true, body: body}
+		}
+
+		run()
+
+		if len(sent) != 1 {
+			t.Fatalf("expected one message, got: %q", sent)
+		}
+		for _, s := range []string{
+			"nixpkgs-update: 2 failures\n",
+			"Package: foo\nVersion: 7.57.01\nLog: https://nixpkgs-update-logs.nix-community.org/foo/2000-01-02.log\n",
+			"Package: bar\n",
+			"\n  - passlib==1.9.6 not satisfied by version 1.9.4\n",
+		} {
+			if !strings.Contains(sent[0], s) {
+				t.Errorf("expected %q in: %s", s, sent[0])
+			}
+		}
+		if strings.Contains(sent[0], "baz") {
+			t.Errorf("should not have been notified about baz: %s", sent[0])
+		}
+	})
+
+	t.Run("matrix is not notified about apprise subscriptions", func(t *testing.T) {
+		logs["foo"] = buildLog{date: "2000-01-03", failed: true}
+		logs["baz"] = buildLog{date: "2000-01-03", failed: true}
+
+		run()
+
+		if expected := []string{evt.RoomID.String()}; !slices.Equal(matrixSent, expected) {
+			t.Errorf("expected: %q; got: %q", expected, matrixSent)
+		}
+	})
+
+	t.Run("the same failures are not repeated", func(t *testing.T) {
+		run()
+
+		if len(sent) != 0 {
+			t.Errorf("expected no messages, got: %q", sent)
+		}
+	})
+
+	t.Run("new success", func(t *testing.T) {
+		logs["foo"] = buildLog{date: "2000-01-04"}
+
+		run()
+
+		if len(sent) != 0 {
+			t.Errorf("expected no messages, got: %q", sent)
+		}
+	})
+
+	t.Run("sending is retried on the next run", func(t *testing.T) {
+		logs["foo"] = buildLog{date: "2000-01-05", failed: true}
+		sendErr = errors.New("server is down")
+
+		run()
+
+		if len(sent) != 1 {
+			t.Fatalf("expected one attempt, got: %q", sent)
+		}
+
+		logs["bar"] = buildLog{date: "2000-01-05", failed: true}
+		sendErr = nil
+
+		run()
+
+		if len(sent) != 1 {
+			t.Fatalf("expected one message, got: %q", sent)
+		}
+		for _, ap := range []string{"foo", "bar"} {
+			if !strings.Contains(sent[0], fmt.Sprintf("Package: %s\nVersion: unknown\n", ap)) {
+				t.Errorf("expected %s in: %s", ap, sent[0])
+			}
+		}
+
+		run()
+
+		if len(sent) != 0 {
+			t.Errorf("expected no messages, got: %q", sent)
+		}
+	})
+}
+
+func TestSyncAppriseSubs(t *testing.T) {
+	stubMaintainerIndex()
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
+
+	addPackages("btrbk", "diceware", "python3Packages.foo", "bar", "baz")
+	sub("baz")
+
+	// NOTE: each of these steps depends on the previous ones.
+	steps := []struct {
+		name     string
+		follow   string
+		packages string
+		expected []string
+	}{
+		{
+			name:     "follow and packages",
+			follow:   "asymmetric",
+			packages: "bar, python312Packages.foo",
+			expected: []string{"bar", "btrbk", "diceware", "python3Packages.foo"},
+		},
+		{
+			name:     "unknown package",
+			follow:   "asymmetric",
+			packages: "bar,nonexistent",
+			expected: []string{"bar", "btrbk", "diceware"},
+		},
+		{
+			name:     "maintainer without packages",
+			follow:   "nonexistent",
+			packages: "bar",
+			expected: []string{"bar", "btrbk", "diceware"},
+		},
+		{
+			name:     "only packages",
+			packages: "bar",
+			expected: []string{"bar"},
+		},
+	}
+
+	for _, s := range steps {
+		t.Run(s.name, func(t *testing.T) {
+			setFlag(t, appriseFollow, s.follow)
+			setFlag(t, apprisePackages, s.packages)
+
+			syncAppriseSubs(ctx)
+
+			if got := appriseSubs(); !slices.Equal(got, s.expected) {
+				t.Errorf("expected: %q; got: %q", s.expected, got)
+			}
+		})
+	}
+
+	if exists, _ := checkIfSubExists(ctx, "baz", evt.RoomID.String()); !exists {
+		t.Error("Matrix subscription should not have been removed")
+	}
+}
+
+func TestAppriseEmail(t *testing.T) {
+	const body = "Package: foo\n\n  <b>not html</b> &amp;\n.\n"
+
+	tt := []struct {
+		name        string
+		implicitTLS bool
+		mode        string
+	}{
+		{name: "STARTTLS", mode: "starttls"},
+		{name: "implicit TLS", implicitTLS: true, mode: "ssl"},
+	}
+
+	for _, v := range tt {
+		t.Run(v.name, func(t *testing.T) {
+			srv := startSMTPServer(t, v.implicitTLS)
+
+			send, err := newAppriseSender(fmt.Sprintf("mailtos://user%%40example.org:p%%40ss%%2Fword@%s?from=bot@example.org&to=me@example.org&mode=%s", srv.addr, v.mode))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := send("nixpkgs-update failed for foo", body); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			e := <-srv.received
+			if !e.tls {
+				t.Error("connection was not encrypted")
+			}
+			if e.username != "user@example.org" || e.password != "p@ss/word" {
+				t.Errorf("wrong credentials: %q, %q", e.username, e.password)
+			}
+			if expected := []string{"me@example.org"}; !slices.Equal(e.to, expected) {
+				t.Errorf("expected: %q; got: %q", expected, e.to)
+			}
+			if expected := "nixpkgs-update failed for foo"; e.subject != expected {
+				t.Errorf("expected: %q; got: %q", expected, e.subject)
+			}
+			if expected := "text/plain"; e.contentType != expected {
+				t.Errorf("expected: %q; got: %q", expected, e.contentType)
+			}
+			if got, expected := strings.TrimSpace(e.body), strings.TrimSpace(body); got != expected {
+				t.Errorf("expected: %q; got: %q", expected, got)
+			}
+		})
+	}
+}
+
+// No matter what goes wrong, the credentials should not be in the error.
+func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
+	srv := startSMTPServer(t, false)
+	srv.authError = `wrong password: "s3cr%t or %22s3cr%25t`
+
+	tt := []struct {
+		name     string
+		url      string
+		expected string
+	}{
+		{
+			name:     "authentication failure",
+			url:      fmt.Sprintf("mailtos://user:%%22s3cr%%25t@%s?from=bot@example.org", srv.addr),
+			expected: "wrong password: *** or ***",
+		},
+		{
+			name:     "connection failure",
+			url:      "mailtos://user:s3cr%25t@127.0.0.1:1?from=bot@example.org",
+			expected: "connection refused",
+		},
+		{
+			name:     "missing sender",
+			url:      "mailtos://:s3cr%25t@example.org",
+			expected: "invalid from email",
+		},
+		{
+			name:     "unescaped slash",
+			url:      "mailtos://user:s3cr/t@example.org",
+			expected: "withheld",
+		},
+		{
+			name:     "unescaped at sign",
+			url:      "mailtos://user:s3cr@t@example.org",
+			expected: `write "@" as "%40"`,
+		},
+		{
+			name:     "control character",
+			url:      "mailtos://user:s3cr\nt@example.org",
+			expected: "invalid Apprise URL",
+		},
+		{
+			name:     "unsupported service",
+			url:      "nonexistent://user:s3cr@example.org",
+			expected: "unsupported service",
+		},
+		{
+			name:     "other service",
+			url:      "json://user:s3cr@127.0.0.1:1/s3cr",
+			expected: "withheld",
+		},
+	}
+
+	for _, v := range tt {
+		t.Run(v.name, func(t *testing.T) {
+			send, err := newAppriseSender(v.url)
+			if err == nil {
+				err = send("title", "body")
+			}
+
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if strings.Contains(err.Error(), "s3cr") {
+				t.Errorf("credentials in error: %v", err)
+			}
+			if !strings.Contains(err.Error(), v.expected) {
+				t.Errorf("expected %q in: %v", v.expected, err)
+			}
+		})
+	}
+}
+
+func TestSendingFailureIsLoggedWithoutCredentials(t *testing.T) {
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
+	addPackages("foo")
+	setFlag(t, apprisePackages, "foo")
+	syncAppriseSubs(ctx)
+
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	send, err := newAppriseSender("mailtos://user:s3cr@127.0.0.1:1?from=bot@example.org")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	n := appriseNotifier{send: send}
+	n.notify(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+	n.flush(ctx)
+
+	if !strings.Contains(logged.String(), "could not send notification") {
+		t.Errorf("failure should have been logged, got: %s", logged.String())
+	}
+	if strings.Contains(logged.String(), "s3cr") {
+		t.Errorf("credentials in log: %s", logged.String())
+	}
+}
+
+func TestSetupApprise(t *testing.T) {
+	const url = "mailtos://user:pass@example.org"
+
+	file := func(content string) string {
+		path := filepath.Join(t.TempDir(), "url")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	tt := []struct {
+		name     string
+		file     string
+		env      string
+		packages string
+		enabled  bool
+		err      string
+	}{
+		{name: "not configured"},
+		{name: "environment", env: url, packages: "foo", enabled: true},
+		{name: "file", file: file(url + "\n"), packages: "foo", enabled: true},
+		{name: "file takes precedence", file: file("invalid"), env: url, packages: "foo", err: "invalid Apprise URL"},
+		{name: "empty file", file: file("\n"), packages: "foo", err: "is empty"},
+		{name: "missing file", file: "/nonexistent", packages: "foo", err: "no such file"},
+		{name: "packages without URL", packages: "foo", err: "no Apprise URL"},
+		{name: "URL without packages", env: url, err: "no packages"},
+	}
+
+	for _, v := range tt {
+		t.Run(v.name, func(t *testing.T) {
+			t.Setenv(appriseURLEnvVar, v.env)
+			setFlag(t, appriseURLFile, v.file)
+			setFlag(t, apprisePackages, v.packages)
+
+			n, err := setupApprise()
+
+			if enabled := n != nil; enabled != v.enabled {
+				t.Errorf("expected: %v; got: %v", v.enabled, enabled)
+			}
+			if (err == nil) != (v.err == "") || (err != nil && !strings.Contains(err.Error(), v.err)) {
+				t.Errorf("expected error: %q; got: %v", v.err, err)
+			}
+		})
+	}
+}
+
+func TestSendAppriseTest(t *testing.T) {
+	srv := startSMTPServer(t, false)
+	t.Setenv(appriseURLEnvVar, fmt.Sprintf("mailtos://%s?from=bot@example.org&to=me@example.org", srv.addr))
+	setFlag(t, appriseTest, true)
+
+	if err := sendAppriseTest(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if e := <-srv.received; e.subject != "nixpkgs-update-notifier test" {
+		t.Errorf("unexpected subject: %q", e.subject)
+	}
+}
