@@ -2,10 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 )
+
+func isListed(ctx context.Context, ap string) (exists bool, err error) {
+	err = db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM packages WHERE listed AND attr_path = ?)", ap).Scan(&exists)
+
+	return exists, err
+}
 
 func isSubscribed(ctx context.Context, ap string) (exists bool, err error) {
 	err = db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM subscriptions WHERE attr_path = ?)", ap).Scan(&exists)
@@ -27,7 +34,7 @@ func findPackagesForHandle(ctx context.Context, handle string) ([]string, error)
 	}
 	placeholders := strings.Join(qmarks, ",")
 
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT attr_path FROM packages WHERE attr_path IN (%s) ORDER BY attr_path", placeholders), args...)
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT attr_path FROM packages WHERE listed AND attr_path IN (%s) ORDER BY attr_path", placeholders), args...)
 	if err != nil {
 		panic(err)
 	}
@@ -64,20 +71,25 @@ func findPackagesForHandle(ctx context.Context, handle string) ([]string, error)
 // - but the log predates the subscription, so we notified on a stale log
 //
 // NOTE: this invariant is also enforced via an SQL trigger.
+//
+// If the package was subscribed to before, the date is kept, so that a failure
+// in between is not lost. If it has no logs yet, the first one will be new.
 func subscribe(ctx context.Context, ap string) error {
 	slog.Debug("subscribing", "attr_path", ap)
 
-	date, err := h.dateFetcher(ctx, packageURL(ap))
-	if err != nil {
-		if httpErr, ok := err.(*HTTPError); ok {
-			return fmt.Errorf("http error while fetching date for %s: %w", ap, httpErr)
-		} else {
-			return err
-		}
+	var visited bool
+	if err := db.QueryRowContext(ctx, "SELECT last_visited IS NOT NULL FROM packages WHERE attr_path = ?", ap).Scan(&visited); err != nil {
+		return err
 	}
 
-	if _, err := db.ExecContext(ctx, "UPDATE packages SET last_visited = ? WHERE attr_path = ?", date, ap); err != nil {
-		return err
+	if !visited {
+		date, err := h.dateFetcher(ctx, packageURL(ap))
+		if err != nil && !errors.Is(err, errNoLogs) {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, "UPDATE packages SET last_visited = ? WHERE attr_path = ?", date, ap); err != nil {
+			return err
+		}
 	}
 
 	if _, err := db.ExecContext(ctx, "INSERT INTO subscriptions(attr_path) VALUES (?)", ap); err != nil {

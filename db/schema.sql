@@ -1,10 +1,11 @@
 CREATE TABLE IF NOT EXISTS subscriptions (
-  attr_path TEXT PRIMARY KEY REFERENCES packages(attr_path) ON DELETE CASCADE
+  attr_path TEXT PRIMARY KEY REFERENCES packages(attr_path)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS packages (
   attr_path TEXT PRIMARY KEY,
-  last_visited TEXT
+  last_visited TEXT, -- "" if the package had no logs
+  listed INTEGER NOT NULL DEFAULT TRUE -- whether the log site still has it
 ) STRICT;
 
 CREATE TRIGGER IF NOT EXISTS ensure_packages_last_visited_set BEFORE INSERT ON subscriptions

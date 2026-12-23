@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,14 +19,13 @@ const restartExitCode = 100
 
 type HTTPError struct {
 	StatusCode int
-	Body       string
 }
 
 // Caches ETAG send by channels.nixos.org.
 var packagesETag string
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("HTTP error: %d - %s", e.StatusCode, e.Body)
+	return fmt.Sprintf("HTTP error: %d", e.StatusCode)
 }
 
 func newReqWithUA(ctx context.Context, url string) (*http.Request, error) {
@@ -32,12 +33,33 @@ func newReqWithUA(ctx context.Context, url string) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "https://github.com/asymmetric/nixpkgs-update-notifier")
+	req.Header.Set("User-Agent", "https://github.com/thanegill/nixpkgs-update-notifier")
 
 	return req, nil
 }
 
+// The list of packages has a few megabytes.
+const maxPageSize = 64 << 20
+
 func makeRequest(ctx context.Context, url string) ([]byte, error) {
+	return fetch(ctx, url, func(r io.Reader) ([]byte, error) {
+		body, err := io.ReadAll(io.LimitReader(r, maxPageSize+1))
+		if err == nil && len(body) > maxPageSize {
+			return nil, errors.New("the page is too large")
+		}
+
+		return body, err
+	})
+}
+
+// A log is usually a few kilobytes. Of one larger than twice this, only the start and the end are read.
+const maxLogPart = 8 << 20
+
+func fetchLog(ctx context.Context, url string) ([]byte, error) {
+	return fetch(ctx, url, func(r io.Reader) ([]byte, error) { return readEnds(r, maxLogPart) })
+}
+
+func fetch(ctx context.Context, url string, read func(io.Reader) ([]byte, error)) ([]byte, error) {
 	req, err := newReqWithUA(ctx, url)
 	if err != nil {
 		return nil, err
@@ -45,23 +67,43 @@ func makeRequest(ctx context.Context, url string) ([]byte, error) {
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{StatusCode: resp.StatusCode}
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{
-			StatusCode: resp.StatusCode,
-			Body:       string(body),
-		}
+	body, err := read(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", url, err)
 	}
 
 	return body, nil
+}
+
+// readEnds returns the first and the last n bytes of r, or all of it if it isn't longer than that.
+func readEnds(r io.Reader, n int) ([]byte, error) {
+	head, err := io.ReadAll(io.LimitReader(r, int64(n)))
+	if err != nil {
+		return nil, err
+	}
+
+	var tail []byte
+	buf := make([]byte, min(n, 1<<20))
+	for {
+		read, err := r.Read(buf)
+		tail = append(tail, buf[:read]...)
+		if len(tail) > 2*n {
+			tail = slices.Clone(tail[len(tail)-n:])
+		}
+		if err == io.EOF {
+			return append(head, tail[max(0, len(tail)-n):]...), nil
+		} else if err != nil {
+			return nil, err
+		}
+	}
 }
 
 // Given a log url, returns its date.
@@ -70,7 +112,7 @@ func makeRequest(ctx context.Context, url string) ([]byte, error) {
 func getDate(url string) (date string) {
 	components := strings.Split(url, "/")
 
-	date = strings.Trim(components[len(components)-1], ".log")
+	date = strings.TrimSuffix(components[len(components)-1], ".log")
 
 	return
 }
@@ -94,13 +136,13 @@ func fatal(err error) {
 
 // TODO: log duration of the whole thing to Info
 // Fetches the packages.json.br, unpacks it and parses it.
-func fetchPackagesJSON(ctx context.Context) {
+func fetchPackagesJSON(ctx context.Context) error {
 	slog.Debug("downloading packages.json.br")
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, "GET", packagesURL, nil)
+	req, err := newReqWithUA(ctx, packagesURL)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	if packagesETag != "" {
@@ -108,26 +150,28 @@ func fetchPackagesJSON(ctx context.Context) {
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
 		slog.Debug("packages.json unchanged", "elapsed", time.Since(start))
-		return
+		return nil
 	case http.StatusOK: // just exit switch and continue
 	default:
-		panic(&HTTPError{StatusCode: resp.StatusCode})
+		return &HTTPError{StatusCode: resp.StatusCode}
 	}
 
 	slog.Debug("parsing packages.json")
 	idx, err := buildMaintainerIndex(brotli.NewReader(resp.Body))
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	mIndex = idx
 
 	slog.Info("package.json handling completed", "elapsed", time.Since(start), "handles", len(idx))
+
+	return nil
 }

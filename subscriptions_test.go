@@ -184,7 +184,7 @@ func TestFindPackagesForHandle(t *testing.T) {
 	})
 }
 
-func TestSubscribeSetsLastVisited(t *testing.T) {
+func TestSubscribeSetsMissingDate(t *testing.T) {
 	if err := setupDB(ctx, ":memory:"); err != nil {
 		panic(err)
 	}
@@ -196,7 +196,7 @@ func TestSubscribeSetsLastVisited(t *testing.T) {
 		panic(err)
 	}
 
-	for _, ap := range []string{"foo", "bar"} {
+	for ap, expected := range map[string]string{"foo": today, "bar": "1970-01-01"} {
 		if err := subscribe(ctx, ap); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -205,8 +205,8 @@ func TestSubscribeSetsLastVisited(t *testing.T) {
 		if err := db.QueryRow("SELECT last_visited FROM packages WHERE attr_path = ?", ap).Scan(&lv); err != nil {
 			panic(err)
 		}
-		if lv != today {
-			t.Errorf("%s: expected: %s; got: %s", ap, today, lv)
+		if lv != expected {
+			t.Errorf("%s: expected: %s; got: %s", ap, expected, lv)
 		}
 	}
 }

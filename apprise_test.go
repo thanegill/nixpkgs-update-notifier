@@ -113,7 +113,7 @@ func TestAppriseNotifier(t *testing.T) {
 		}
 		for _, s := range []string{
 			"nixpkgs-update: 2 failures\n",
-			"Package: foo\nVersion: 7.57.01\nLog: https://nixpkgs-update-logs.nix-community.org/foo/2000-01-02.log\n",
+			"Package: foo\nVersion: 7.57.01\nLog: https://nixpkgs-update-logs.nixos.org/foo/2000-01-02.log\n",
 			"Package: bar\n",
 			"\n  - passlib==1.9.6 not satisfied by version 1.9.4\n",
 		} {
@@ -446,7 +446,7 @@ func TestSendingFailureIsLoggedWithoutCredentials(t *testing.T) {
 	}
 	n := appriseNotifier{send: send}
 	queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
-	n.flush(ctx)
+	logErrors(errors.Join(nil, n.flush(ctx)))
 
 	if !strings.Contains(logged.String(), "could not send notification") {
 		t.Errorf("failure should have been logged, got: %s", logged.String())
@@ -523,10 +523,10 @@ func TestDryRunApprise(t *testing.T) {
 	h.logFetcher = fetchLatestLog
 
 	serveLogs(t, map[string]string{
-		"/":                   `<a href="../">../</a> <a href="foo/">foo/</a> <a href="bar/">bar/</a>`,
-		"/foo":                `<a href="2000-01-01.log">2000-01-01.log</a>`,
+		"/":                   listing("foo/", "bar/"),
+		"/foo":                listing("2000-01-01.log"),
 		"/foo/2000-01-01.log": "Received ExitFailure 1 when running\n",
-		"/bar":                `<a href="2000-01-01.log">2000-01-01.log</a>`,
+		"/bar":                listing("2000-01-01.log"),
 		"/bar/2000-01-01.log": "all good\n",
 	})
 	setFlag(t, apprisePackages, "foo,bar")

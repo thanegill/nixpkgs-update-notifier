@@ -63,9 +63,7 @@ func (n appriseNotifier) flush(ctx context.Context) error {
 
 	title, body := formatFailures(fs)
 	if err := n.send(title, body); err != nil {
-		slog.Error("could not send notification, will retry on next run", "failures", len(fs), "err", err)
-
-		return err
+		return fmt.Errorf("could not send notification about %d failures, will retry on next run: %w", len(fs), err)
 	}
 
 	if _, err := db.ExecContext(ctx, "DELETE FROM apprise_queue"); err != nil {
@@ -119,7 +117,8 @@ func formatFailures(fs []failure) (title, body string) {
 // syncAppriseSubs makes the subscriptions match the configuration.
 //
 // New subscriptions start from the latest log, so failures that predate them are not sent.
-func syncAppriseSubs(ctx context.Context) {
+func syncAppriseSubs(ctx context.Context) error {
+	var errs []error
 	var aps []string
 	for ap := range strings.SplitSeq(*apprisePackages, ",") {
 		if ap = strings.TrimSpace(ap); ap != "" {
@@ -134,7 +133,7 @@ func syncAppriseSubs(ctx context.Context) {
 		}
 		if len(mps) == 0 {
 			// Keep the existing subscriptions: subscribing again later would skip the failures in between.
-			slog.Warn("no packages found for maintainer", "handle", *appriseFollow)
+			errs = append(errs, fmt.Errorf("no packages found for maintainer %s", *appriseFollow))
 		} else {
 			unsubscribeAppriseExcept(ctx, append(mps, aps...))
 		}
@@ -144,6 +143,13 @@ func syncAppriseSubs(ctx context.Context) {
 	}
 
 	for _, ap := range aps {
+		if listed, err := isListed(ctx, ap); err != nil {
+			fatal(err)
+		} else if !listed {
+			errs = append(errs, fmt.Errorf("unknown package: %s", ap))
+
+			continue
+		}
 		if exists, err := isSubscribed(ctx, ap); err != nil {
 			fatal(err)
 		} else if exists {
@@ -151,13 +157,15 @@ func syncAppriseSubs(ctx context.Context) {
 		}
 
 		if err := subscribe(ctx, ap); err != nil {
-			slog.Warn("could not subscribe to package", "ap", ap, "err", err)
+			errs = append(errs, fmt.Errorf("subscribing to %s: %w", ap, err))
 
 			continue
 		}
 
 		slog.Info("added sub", "ap", ap)
 	}
+
+	return errors.Join(errs...)
 }
 
 func unsubscribeAppriseExcept(ctx context.Context, aps []string) {
@@ -296,13 +304,7 @@ func dryRunApprise(ctx context.Context, w io.Writer) error {
 		return err
 	}}
 
-	storeAttrPaths(ctx, *mainURL)
-	if *appriseFollow != "" {
-		fetchPackagesJSON(ctx)
-	}
-	syncAppriseSubs(ctx)
-	updateSubs(ctx)
-	if err := n.flush(ctx); err != nil {
+	if err := errors.Join(fetchFollowed(ctx), checkErrors(ctx, n)); err != nil {
 		return err
 	}
 

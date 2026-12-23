@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +22,7 @@ import (
 	"golang.org/x/net/html"
 )
 
-var mainURL = flag.String("url", "https://nixpkgs-update-logs.nix-community.org", "Webpage with logs")
+var mainURL = flag.String("url", "https://nixpkgs-update-logs.nixos.org", "Webpage with logs")
 var dbPath = flag.String("db", "data.db", "Path to the DB file")
 var checkErrorsTickerOpt = flag.Duration("timers.check-errors", 24*time.Hour, "How often to check for new errors")
 var jsonTickerOpt = flag.Duration("timers.fetch-packages", 5*time.Minute, "How often to fetch packages.json.br")
@@ -29,7 +31,8 @@ var debug = flag.Bool("debug", false, "Enable debug logging")
 
 var db *sql.DB
 
-var httpClient = &http.Client{}
+// The timeout includes reading the body, so that a stalled server cannot block everything.
+var httpClient = &http.Client{Timeout: 2 * time.Minute}
 
 // TODO: rename last_visited to last_log_date?
 // Ensure invariant: a subscription can't be added before the corresponding package has had its last_visited column set.
@@ -77,7 +80,8 @@ func main() {
 	}
 	if *appriseDryRun {
 		if err := dryRunApprise(ctx, os.Stdout); err != nil {
-			fatal(err)
+			logErrors(err)
+			os.Exit(1)
 		}
 
 		return
@@ -94,10 +98,8 @@ func main() {
 	defer db.Close()
 
 	if *once {
-		if *appriseFollow != "" {
-			fetchPackagesJSON(ctx)
-		}
-		if err := checkErrors(ctx, n); err != nil {
+		if err := errors.Join(fetchFollowed(ctx), checkErrors(ctx, n)); err != nil {
+			logErrors(err)
 			db.Close()
 			os.Exit(1)
 		}
@@ -112,22 +114,18 @@ func main() {
 
 	slog.Info("initialized", "delay", checkErrorsTickerOpt)
 
-	if *appriseFollow != "" {
-		fetchPackagesJSON(ctx)
-	}
-	_ = checkErrors(ctx, n)
+	logErrors(fetchFollowed(ctx))
+	logErrors(checkErrors(ctx, n))
 
 	for {
 		select {
 		case <-updateTicker.C:
 			slog.Info("new ticker run")
-			_ = checkErrors(ctx, n)
+			logErrors(checkErrors(ctx, n))
 		case <-jsonTicker.C:
 			// NOTE: in theory, this could be done in a goroutine, but in practice,
 			// the program is idling so often that it's not really necessary.
-			if *appriseFollow != "" {
-				fetchPackagesJSON(ctx)
-			}
+			logErrors(fetchFollowed(ctx))
 		case <-optimizeTicker.C:
 			slog.Info("optimizing DB")
 			if _, err := db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
@@ -137,44 +135,88 @@ func main() {
 	}
 }
 
-// It returns an error if a notification could not be sent, which it has already logged.
-func checkErrors(ctx context.Context, n appriseNotifier) error {
-	storeAttrPaths(ctx, *mainURL)
-	updateSubs(ctx)
-	syncAppriseSubs(ctx)
+// fetchFollowed updates the maintainer index, if it is needed.
+func fetchFollowed(ctx context.Context) error {
+	if *appriseFollow == "" {
+		return nil
+	}
+	if err := fetchPackagesJSON(ctx); err != nil {
+		return fmt.Errorf("fetching packages.json: %w", err)
+	}
 
-	return n.flush(ctx)
+	return nil
+}
+
+// checkErrors does as much as it can, e.g. it still sends what is queued when
+// the log site is down, and returns everything that went wrong.
+func checkErrors(ctx context.Context, n appriseNotifier) error {
+	var errs []error
+	if err := storeAttrPaths(ctx, *mainURL); err != nil {
+		errs = append(errs, fmt.Errorf("fetching the list of packages: %w", err))
+	} else {
+		errs = append(errs, syncAppriseSubs(ctx))
+	}
+	errs = append(errs, updateSubs(ctx), n.flush(ctx))
+
+	return errors.Join(errs...)
+}
+
+// logErrors logs each of the errors that were joined into err.
+func logErrors(err error) {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, err := range joined.Unwrap() {
+			logErrors(err)
+		}
+	} else if err != nil {
+		slog.Error("error", "err", err)
+	}
 }
 
 // scrapes the main page, saving package names to db
-func storeAttrPaths(ctx context.Context, url string) {
-	body, err := makeRequest(ctx, url)
+//
+// Packages that are no longer on the page are kept, but marked as such.
+func storeAttrPaths(ctx context.Context, url string) error {
+	hrefs, err := fetchListing(ctx, url)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
-	doc, err := html.Parse(bytes.NewReader(body))
-	if err != nil {
-		panic(err)
-	}
-
-	hrefs := htmlquery.Find(doc, "//a/@href")
-	slog.Info("storing attr paths", "count", len(hrefs))
+	var aps []string
 	for _, href := range hrefs {
-		attrPath := strings.TrimSuffix(htmlquery.InnerText(href), "/")
-		if regexes.Ignore().MatchString(attrPath) {
-			continue
+		if ap := strings.TrimSuffix(href, "/"); !regexes.Ignore().MatchString(ap) {
+			aps = append(aps, ap)
 		}
-		if _, err := db.ExecContext(ctx, "INSERT OR IGNORE INTO packages(attr_path) VALUES (?)", attrPath); err != nil {
+	}
+	slog.Info("storing attr paths", "count", len(aps))
+	if len(aps) == 0 {
+		return errors.New("the list is empty")
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE packages SET listed = FALSE"); err != nil {
+		fatal(err)
+	}
+	for _, ap := range aps {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO packages(attr_path) VALUES (?) ON CONFLICT DO UPDATE SET listed = TRUE", ap); err != nil {
 			fatal(err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		fatal(err)
+	}
+
+	return nil
 }
 
 // Iterates over subscribed-to packages, and fetches their latest log, printing out whether it contained an error.
 // It also updates the packages.last_visited column.
-func updateSubs(ctx context.Context) {
-	rows, err := db.QueryContext(ctx, "SELECT attr_path FROM subscriptions ORDER BY attr_path")
+//
+// A package that cannot be checked does not keep the others from being checked.
+func updateSubs(ctx context.Context) error {
+	rows, err := db.QueryContext(ctx, "SELECT attr_path FROM subscriptions JOIN packages USING (attr_path) WHERE listed ORDER BY attr_path")
 	if err != nil {
 		fatal(err)
 	}
@@ -192,31 +234,20 @@ func updateSubs(ctx context.Context) {
 		fatal(err)
 	}
 
+	var errs []error
 	for _, ap := range aps {
 		url := packageURL(ap)
 		// TODO: make async
 		// TODO: we could sometimes avoid fetching altogether if we passed last_visited
 		log, err := h.logFetcher(ctx, url)
 		if err != nil {
-			if httpErr, ok := err.(*HTTPError); ok {
-				if httpErr.StatusCode == http.StatusNotFound {
-					slog.Info("non-existent package detected, deleting it and related subscriptions", "attr_path", ap)
-
-					if _, err := db.ExecContext(ctx, "DELETE FROM packages WHERE attr_path = ?", ap); err != nil {
-						fatal(err)
-					}
-				} else {
-					slog.Error("http error while updating, skipping", "ap", ap, "status", httpErr.StatusCode)
-				}
-
-				continue
-			} else if errors.Is(err, errNoLogs) {
-				slog.Warn("package has no logs, skipping", "ap", ap)
-
-				continue
+			if errors.Is(err, errNoLogs) {
+				slog.Info("package has no logs, skipping", "ap", ap)
 			} else {
-				panic(err)
+				errs = append(errs, fmt.Errorf("checking %s: %w", ap, err))
 			}
+
+			continue
 		}
 
 		// avoid duplicate notifications by ensuring we haven't already notified for this log
@@ -239,6 +270,8 @@ func updateSubs(ctx context.Context) {
 			slog.Info("no new log", "url", url, "date", log.date)
 		}
 	}
+
+	return errors.Join(errs...)
 }
 
 // buildLog is one run of nixpkgs-update for a package.
@@ -266,7 +299,7 @@ func fetchLatestLog(ctx context.Context, url string) (buildLog, error) {
 
 	slog.Debug("fetching log", "url", purl)
 
-	body, err := makeRequest(ctx, purl)
+	body, err := fetchLog(ctx, purl)
 	if err != nil {
 		return buildLog{}, err
 	}
@@ -278,27 +311,53 @@ var errNoLogs = errors.New("no logs found")
 
 // Given the URL of a package, it returns the URL of the latest log, or errNoLogs if there isn't one.
 //
-// It does this by parsing the fetched HTML and getting the latest link.
+// It does this by parsing the fetched HTML and getting the link with the latest date.
 //
 // Therefore, it makes 1 HTTP request.
 func fetchLatestLogURL(ctx context.Context, url string) (string, error) {
-	body, err := makeRequest(ctx, url)
+	hrefs, err := fetchListing(ctx, url)
 	if err != nil {
 		return "", err
+	}
+
+	var latest string
+	for _, href := range hrefs {
+		if logName.MatchString(href) {
+			latest = max(latest, href)
+		}
+	}
+	if latest == "" {
+		return "", errNoLogs
+	}
+
+	return fmt.Sprintf("%s/%s", url, latest), nil
+}
+
+// The names sort by date.
+var logName = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\.log$`)
+
+// fetchListing returns the links on a page of the log site, which are directory indexes.
+//
+// It fails if the page is something else, e.g. a maintenance page.
+func fetchListing(ctx context.Context, url string) (hrefs []string, err error) {
+	body, err := makeRequest(ctx, url)
+	if err != nil {
+		return nil, err
 	}
 
 	doc, err := html.Parse(bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	n := htmlquery.FindOne(doc, "//a[contains(@href, '.log')][last()]/@href")
-	if n == nil {
-		return "", errNoLogs
+	for _, n := range htmlquery.Find(doc, "//a/@href") {
+		hrefs = append(hrefs, htmlquery.InnerText(n))
 	}
-	href := htmlquery.InnerText(n)
+	if !slices.Contains(hrefs, "../") {
+		return nil, fmt.Errorf("%s is not a directory index", url)
+	}
 
-	return fmt.Sprintf("%s/%s", url, href), nil
+	return hrefs, nil
 }
 
 // Given a URL of a package, it returns the date of the latest log.
