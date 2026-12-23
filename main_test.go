@@ -369,6 +369,53 @@ func TestQueueIsSentDuringOutage(t *testing.T) {
 	i.expect(1, "nixpkgs-update failed for foo")
 }
 
+// A package can be missing from the log site for one run, while its failure is still queued.
+func TestQueueOfMissingPackageIsSent(t *testing.T) {
+	stubMaintainerIndex()
+
+	for _, v := range []struct{ follow, packages string }{{"asymmetric", ""}, {"", "btrbk,diceware"}} {
+		t.Run(v.follow+v.packages, func(t *testing.T) {
+			if err := setupDB(ctx, ":memory:"); err != nil {
+				panic(err)
+			}
+			h = handlers{logFetcher: fetchLatestLog, dateFetcher: fetchLatestLogDate}
+			site := serveLogs(t, map[string]string{
+				"/":                        listing("btrbk/", "diceware/"),
+				"/btrbk":                   listing("2000-01-01.log"),
+				"/btrbk/2000-01-01.log":    "all good\n",
+				"/diceware":                listing("2000-01-01.log"),
+				"/diceware/2000-01-01.log": "all good\n",
+			})
+			setFlag(t, appriseFollow, v.follow)
+			setFlag(t, apprisePackages, v.packages)
+
+			sendErr := errors.New("server is down")
+			var sent []string
+			n := appriseNotifier{send: func(title, body string) error {
+				if sendErr == nil {
+					sent = append(sent, title)
+				}
+				return sendErr
+			}}
+
+			checkErrors(ctx, n)
+			site.set("/btrbk", listing("2000-01-02.log"))
+			site.set("/btrbk/2000-01-02.log", failingLog)
+			checkErrors(ctx, n)
+			site.set("/", listing("diceware/"))
+			checkErrors(ctx, n)
+			site.set("/", listing("btrbk/", "diceware/"))
+			sendErr = nil
+			checkErrors(ctx, n)
+			checkErrors(ctx, n)
+
+			if expected := []string{"nixpkgs-update failed for btrbk"}; !slices.Equal(sent, expected) {
+				t.Errorf("expected: %q; got: %q", expected, sent)
+			}
+		})
+	}
+}
+
 func TestRemovedPackageReturns(t *testing.T) {
 	i := newInstance(t)
 	i.packages = "foo"

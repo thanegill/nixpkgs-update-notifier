@@ -197,10 +197,9 @@ func unsubscribeAppriseExcept(ctx context.Context, aps []string) {
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(aps)), ",")
 
-	for _, table := range []string{"subscriptions", "apprise_queue"} {
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE attr_path NOT IN (%s)", table, placeholders), args...); err != nil {
-			fatal(err)
-		}
+	// What is queued is still sent: a package can also be missing from the log site or packages.json for only one run.
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("DELETE FROM subscriptions WHERE attr_path NOT IN (%s)", placeholders), args...); err != nil {
+		fatal(err)
 	}
 }
 
@@ -332,7 +331,6 @@ func dryRunApprise(ctx context.Context, w io.Writer) error {
 	if err := errors.Join(fetchFollowed(ctx), checkErrors(ctx, n)); err != nil {
 		return err
 	}
-
 	if !sent {
 		fmt.Fprintln(w, "No failures")
 	}

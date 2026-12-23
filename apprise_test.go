@@ -666,12 +666,6 @@ func TestQueue(t *testing.T) {
 		t.Errorf("expected: %q; got: %q", expected, got)
 	}
 
-	*apprisePackages = "foo"
-	syncAppriseSubs(ctx)
-	if got, expected := queued(), []string{"foo 2000-01-02"}; !slices.Equal(got, expected) {
-		t.Errorf("expected only packages that are configured: %q; got: %q", expected, got)
-	}
-
 	n := appriseNotifier{send: func(string, string) error {
 		// Another process finds something
 		queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-03"})
