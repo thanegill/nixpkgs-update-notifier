@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -198,6 +199,10 @@ func updateSubs(ctx context.Context) {
 				}
 
 				continue
+			} else if errors.Is(err, errNoLogs) {
+				slog.Warn("package has no logs, skipping", "ap", ap)
+
+				continue
 			} else {
 				panic(err)
 			}
@@ -250,7 +255,9 @@ func fetchLatestLogState(ctx context.Context, url string) (string, bool, error) 
 	return getDate(purl), regexes.Error().Match(body), nil
 }
 
-// Given the URL of a package, it returns the URL of the latest log.
+var errNoLogs = errors.New("no logs found")
+
+// Given the URL of a package, it returns the URL of the latest log, or errNoLogs if there isn't one.
 //
 // It does this by parsing the fetched HTML and getting the latest link.
 //
@@ -267,6 +274,9 @@ func fetchLatestLogURL(ctx context.Context, url string) (string, error) {
 	}
 
 	n := htmlquery.FindOne(doc, "//a[contains(@href, '.log')][last()]/@href")
+	if n == nil {
+		return "", errNoLogs
+	}
 	href := htmlquery.InnerText(n)
 
 	return fmt.Sprintf("%s/%s", url, href), nil
