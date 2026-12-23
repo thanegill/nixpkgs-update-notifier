@@ -51,8 +51,8 @@ const packagesURL = "https://channels.nixos.org/nixos-unstable/packages.json.br"
 
 // These are abstracted so that we can pass a different function in tests.
 type handlers struct {
-	// Fetches logs for a URL.
-	logFetcher func(context.Context, string) (string, bool, error)
+	// Fetches latest log for a URL.
+	logFetcher func(context.Context, string) (buildLog, error)
 	// Fetches last log date for a URL.
 	dateFetcher func(context.Context, string) (string, error)
 	// Sends messages to  a user via Matrix.
@@ -69,7 +69,7 @@ var mu sync.RWMutex
 func init() {
 	// default handlers
 	h = handlers{
-		logFetcher:  fetchLatestLogState,
+		logFetcher:  fetchLatestLog,
 		dateFetcher: fetchLatestLogDate,
 		sender:      sendMarkdown,
 	}
@@ -87,6 +87,7 @@ func main() {
 	defer clients.db.Close()
 
 	clients.matrix = setupMatrix()
+	notifiers = append(notifiers, matrixNotifier{})
 	go func() {
 		if err := clients.matrix.Sync(); err != nil {
 			panic(err)
@@ -185,7 +186,7 @@ func updateSubs(ctx context.Context) {
 		url := packageURL(ap)
 		// TODO: make async
 		// TODO: we could sometimes avoid fetching altogether if we passed last_visited
-		logDate, hasLogError, err := h.logFetcher(ctx, url)
+		log, err := h.logFetcher(ctx, url)
 		if err != nil {
 			if httpErr, ok := err.(*HTTPError); ok {
 				if httpErr.StatusCode == http.StatusNotFound {
@@ -213,24 +214,34 @@ func updateSubs(ctx context.Context) {
 		if err := clients.db.QueryRowContext(ctx, "SELECT last_visited FROM packages WHERE attr_path = ?", ap).Scan(&lv); err != nil {
 			fatal(err)
 		}
-		if logDate > lv {
-			if hasLogError {
-				slog.Info("new log", "err", true, "url", logURL(ap, logDate))
-				notifySubscribers(ctx, ap, logDate)
+		if log.date > lv {
+			if log.failed {
+				slog.Info("new log", "err", true, "url", logURL(ap, log.date))
+				f := failure{attrPath: ap, date: log.date, url: logURL(ap, log.date)}
+				for _, n := range notifiers {
+					n.notify(ctx, f)
+				}
 			} else {
-				slog.Info("new log", "err", false, "url", logURL(ap, logDate))
+				slog.Info("new log", "err", false, "url", logURL(ap, log.date))
 			}
 
-			if _, err := clients.db.ExecContext(ctx, "UPDATE packages SET last_visited = ? WHERE attr_path = ?", logDate, ap); err != nil {
+			if _, err := clients.db.ExecContext(ctx, "UPDATE packages SET last_visited = ? WHERE attr_path = ?", log.date, ap); err != nil {
 				fatal(err)
 			}
 		} else {
-			slog.Info("no new log", "url", url, "date", logDate)
+			slog.Info("no new log", "url", url, "date", log.date)
 		}
 	}
 }
 
-// Given a package URL, it returns the latest log's date, and whether it contained an error.
+// buildLog is one run of nixpkgs-update for a package.
+type buildLog struct {
+	date string
+	// Whether the log contains an error.
+	failed bool
+}
+
+// Given a package URL, it returns the latest log.
 //
 // It works by:
 // - fetching package page
@@ -238,21 +249,21 @@ func updateSubs(ctx context.Context) {
 // - fetching latest log
 //
 // Therefore, it makes 2 HTTP requests.
-func fetchLatestLogState(ctx context.Context, url string) (string, bool, error) {
+func fetchLatestLog(ctx context.Context, url string) (buildLog, error) {
 	// First HTTP request, returns URL of latest log
 	purl, err := fetchLatestLogURL(ctx, url)
 	if err != nil {
-		return "", false, err
+		return buildLog{}, err
 	}
 
 	slog.Debug("fetching log", "url", purl)
 
 	body, err := makeRequest(ctx, purl)
 	if err != nil {
-		return "", false, err
+		return buildLog{}, err
 	}
 
-	return getDate(purl), regexes.Error().Match(body), nil
+	return buildLog{date: getDate(purl), failed: regexes.Error().Match(body)}, nil
 }
 
 var errNoLogs = errors.New("no logs found")
@@ -291,40 +302,6 @@ func fetchLatestLogDate(ctx context.Context, url string) (string, error) {
 	}
 
 	return getDate(lurl), nil
-}
-
-func notifySubscribers(ctx context.Context, attr_path, date string) {
-	// - find all subscribers for package
-	// - send message in respective room
-	// - if we're not in that room, drop from db of subs?
-	logPath := fmt.Sprintf("%s/%s/%s.log", *mainURL, attr_path, date)
-	slog.Debug("lp", "lp", logPath)
-	rows, err := clients.db.QueryContext(ctx, "SELECT roomid FROM subscriptions WHERE attr_path = ?", attr_path)
-	if err != nil {
-		panic(err)
-	}
-	defer rows.Close()
-
-	roomIDs := make([]string, 0)
-	for rows.Next() {
-		var roomID string
-		if err := rows.Scan(&roomID); err != nil {
-			panic(err)
-		}
-		roomIDs = append(roomIDs, roomID)
-	}
-	if err := rows.Err(); err != nil {
-		panic(err)
-	}
-
-	for _, roomID := range roomIDs {
-		slog.Info("notifying subscriber", "roomid", roomID)
-		s := fmt.Sprintf("New build error for package `%s`: %s", attr_path, logPath)
-		if _, err := h.sender(ctx, s, id.RoomID(roomID)); err != nil {
-			// TODO check if we're not in room, in that case remove sub
-			slog.Error(err.Error())
-		}
-	}
 }
 
 // Decides what to do, based on the message content.
