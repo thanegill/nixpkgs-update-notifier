@@ -357,7 +357,7 @@ func TestAppriseMatrix(t *testing.T) {
 // No matter what goes wrong, the credentials should not be in the error.
 func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
 	srv := startSMTPServer(t, false)
-	srv.authError = `wrong password: "s3cr%t or %22s3cr%25t`
+	srv.authError = "wrong password: AHVzZXIAInMzY3IldA== or %22s3cr%25t"
 
 	tt := []struct {
 		name     string
@@ -367,12 +367,17 @@ func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
 		{
 			name:     "authentication failure",
 			url:      fmt.Sprintf("mailtos://user:%%22s3cr%%25t@%s?from=bot@example.org", srv.addr),
-			expected: "wrong password: *** or ***",
+			expected: "replied with status 535",
 		},
 		{
 			name:     "connection failure",
 			url:      "mailtos://user:s3cr%25t@127.0.0.1:1?from=bot@example.org",
 			expected: "connection refused",
+		},
+		{
+			name:     "certificate for another name",
+			url:      fmt.Sprintf("mailtos://user:s3cr@%s?from=bot@example.org", strings.Replace(srv.addr, "127.0.0.1", "localhost", 1)),
+			expected: "certificate of the server is not valid",
 		},
 		{
 			name:     "missing sender",
@@ -382,7 +387,7 @@ func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
 		{
 			name:     "unescaped slash",
 			url:      "mailtos://user:s3cr/t@example.org",
-			expected: "withheld",
+			expected: "invalid from email",
 		},
 		{
 			name:     "unescaped at sign",
@@ -402,7 +407,7 @@ func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
 		{
 			name:     "other service",
 			url:      "json://user:s3cr@127.0.0.1:1/s3cr",
-			expected: "withheld",
+			expected: "connection refused",
 		},
 	}
 
@@ -416,8 +421,10 @@ func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected an error")
 			}
-			if strings.Contains(err.Error(), "s3cr") {
-				t.Errorf("credentials in error: %v", err)
+			for _, s := range []string{"s3cr", "AHVz"} {
+				if strings.Contains(err.Error(), s) {
+					t.Errorf("credentials in error: %v", err)
+				}
 			}
 			if !strings.Contains(err.Error(), v.expected) {
 				t.Errorf("expected %q in: %v", v.expected, err)

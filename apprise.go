@@ -3,15 +3,17 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
+	"net"
+	"net/textproto"
 	"os"
-	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/asymmetric/nixpkgs-update-notifier/regexes"
@@ -217,7 +219,7 @@ func newAppriseSender(rawURL string) (func(title, body string) error, error) {
 	return func(title, body string) error {
 		err := client.Send(body, apprise.WithTitle(title), apprise.WithNotifyType(apprise.NotifyFailure))
 		if err != nil {
-			return redactAppriseError(err, rawURL)
+			return redactAppriseError(err)
 		}
 		slog.Info("sent notification", "title", title)
 
@@ -225,33 +227,34 @@ func newAppriseSender(rawURL string) (func(title, body string) error, error) {
 	}, nil
 }
 
-// redactAppriseError removes credentials from an error returned by apprise.
+// redactAppriseError replaces an error returned by apprise with one that cannot contain credentials.
 //
-// It always contains the URL. Apart from that, the ones for email are only
-// known to contain what the SMTP server says. Other services have their
-// credentials all over the URL, and might repeat any part of it.
-func redactAppriseError(err error, rawURL string) error {
-	withheld := errors.New("sending failed, details withheld because they might contain credentials")
-
-	targetErr, ok := errors.AsType[*apprise.TargetError](err)
-	if !ok {
-		return withheld
+// The original always contains the URL, and might contain what the server
+// says, which could repeat the credentials in any encoding.
+func redactAppriseError(err error) error {
+	if e, ok := errors.AsType[*textproto.Error](err); ok {
+		return fmt.Errorf("the mail server replied with status %d", e.Code)
 	}
-	u, parseErr := url.Parse(rawURL)
-	if parseErr != nil || (u.Scheme != "mailto" && u.Scheme != "mailtos") {
-		return withheld
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return errors.New("the certificate of the server is not valid")
 	}
-
-	msg := targetErr.Err.Error()
-	if password, _ := u.User.Password(); password != "" {
-		// Server replies are quoted, which escapes some characters.
-		quoted := strings.Trim(strconv.Quote(password), `"`)
-		for _, s := range []string{quoted, password, url.QueryEscape(password)} {
-			msg = strings.ReplaceAll(msg, s, "***")
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return errors.New("the name of the server could not be resolved")
+	}
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		return errno
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return errors.New("the connection timed out")
+	}
+	if e, ok := errors.AsType[*apprise.TargetError](err); ok {
+		switch msg := e.Err.Error(); msg {
+		case "invalid from email", "missing smtp host", "missing targets", "server does not support STARTTLS":
+			return errors.New(msg)
 		}
 	}
 
-	return errors.New(msg)
+	return errors.New("details withheld because they might contain credentials")
 }
 
 func setupApprise() (n appriseNotifier, err error) {
