@@ -25,7 +25,7 @@ If the URL has several recipients and one of them is refused, the message counts
 - You are only notified about logs that are newer than your subscription.
 - If sending fails, it is tried again on the next run (see `-timers.check-errors`).
 - A log is read again for up to two days after its date, because the log site shows logs while they are being written.
-- `-once` checks for failures once and exits, e.g. to run it from a systemd timer. It exits with status 1 if something could not be checked or sent, e.g. if a page could not be fetched, or if a package is not on the log site.
+- `-once` checks for failures once and exits, e.g. to run it from a systemd timer. A request that times out, or that is answered with status 429 or 5xx, is repeated once after a pause (`-retry-pause`). It exits with status 1 if something could not be checked or sent, e.g. if a page could not be fetched, or if a package is not on the log site.
 - `-apprise.test` sends a test message.
 - `-apprise.dry-run` prints a message with all packages that are currently failing, instead of sending it.
 

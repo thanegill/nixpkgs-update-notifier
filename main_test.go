@@ -42,6 +42,8 @@ type logSite struct {
 	pages map[string]string
 	// Maps a path to the status it fails with, or to 0 for a response that is cut off.
 	broken map[string]int
+	// Like broken, but only for the next request.
+	brokenOnce map[string]int
 	// Paths that were requested.
 	requests []string
 }
@@ -58,6 +60,12 @@ func (s *logSite) breakPage(path string, status int) {
 	s.broken[path] = status
 }
 
+func (s *logSite) breakPageOnce(path string, status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.brokenOnce[path] = status
+}
+
 func (s *logSite) repair(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -69,7 +77,13 @@ func (s *logSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	s.requests = append(s.requests, r.URL.Path)
 
-	if status, broken := s.broken[r.URL.Path]; broken && status == 0 {
+	status, broken := s.broken[r.URL.Path]
+	if once, ok := s.brokenOnce[r.URL.Path]; ok {
+		status, broken = once, true
+		delete(s.brokenOnce, r.URL.Path)
+	}
+
+	if broken && status == 0 {
 		w.Header().Set("Content-Length", "1000")
 		fmt.Fprint(w, "cut off")
 	} else if broken {
@@ -86,7 +100,7 @@ func (s *logSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func serveLogs(t *testing.T, pages map[string]string) *logSite {
 	t.Helper()
 
-	s := &logSite{pages: pages, broken: map[string]int{}}
+	s := &logSite{pages: pages, broken: map[string]int{}, brokenOnce: map[string]int{}}
 	srv := httptest.NewServer(s)
 	t.Cleanup(srv.Close)
 	s.url = srv.URL
@@ -138,7 +152,7 @@ func newInstance(t *testing.T) *instance {
 func (i *instance) run(args ...string) (exitCode int, output string) {
 	i.t.Helper()
 
-	cmd := exec.Command(os.Args[0], append([]string{"-once", "-url", i.site.url, "-db", i.db, "-apprise.packages", i.packages}, args...)...)
+	cmd := exec.Command(os.Args[0], append([]string{"-once", "-retry-pause", "1ms", "-url", i.site.url, "-db", i.db, "-apprise.packages", i.packages}, args...)...)
 	cmd.Env = append(os.Environ(), runMainEnvVar+"=1", fmt.Sprintf("%s=mailtos://user:s3cr@%s?from=bot@example.org&to=me@example.org", appriseURLEnvVar, i.mail.addr))
 	out, err := cmd.CombinedOutput()
 	if _, failed := errors.AsType[*exec.ExitError](err); err != nil && !failed {
@@ -263,6 +277,81 @@ func TestOutageDoesNotLoseFailures(t *testing.T) {
 				i.expect(0)
 			})
 		}
+	}
+}
+
+func TestShortOutage(t *testing.T) {
+	for _, status := range []int{429, 500, 503} {
+		i := newInstance(t)
+		i.expect(0)
+		i.fail("foo")
+		for _, path := range []string{"/", "/foo", "/foo/2000-01-02.log", "/bar"} {
+			i.site.breakPageOnce(path, status)
+		}
+		i.expect(0, "nixpkgs-update failed for foo")
+	}
+}
+
+func TestRetriesAreLimited(t *testing.T) {
+	setFlag(t, retryPause, time.Millisecond)
+	site := serveLogs(t, map[string]string{})
+
+	for status, expected := range map[int]int{404: 1, 403: 1, 429: 2, 500: 2} {
+		site.breakPage("/foo", status)
+		site.requests = nil
+		if _, err := makeRequest(ctx, packageURL("foo")); err == nil {
+			t.Errorf("%d: expected an error", status)
+		}
+		if got := len(site.requests); got != expected {
+			t.Errorf("%d: expected %d requests; got: %d", status, expected, got)
+		}
+	}
+}
+
+func TestMainPageTimesOut(t *testing.T) {
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
+	addPackages("foo")
+	setFlag(t, apprisePackages, "foo")
+	if err := syncAppriseSubs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+	h = handlers{logFetcher: fetchLatestLog, dateFetcher: fetchLatestLogDate}
+
+	stall := make(chan struct{})
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.URL.Path)
+		mu.Unlock()
+		<-stall
+	}))
+	defer srv.Close()
+	defer close(stall)
+	setFlag(t, mainURL, srv.URL)
+	setFlag(t, retryPause, time.Millisecond)
+	setFlag(t, &httpClient.Timeout, 100*time.Millisecond)
+
+	var sent []string
+	err := checkErrors(ctx, appriseNotifier{send: func(title, body string) error {
+		sent = append(sent, title)
+		return nil
+	}})
+
+	if !isTimeout(err) {
+		t.Errorf("expected a timeout; got: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if expected := []string{"/", "/"}; !slices.Equal(requests, expected) {
+		t.Errorf("expected requests: %q; got: %q", expected, requests)
+	}
+	if expected := []string{"nixpkgs-update failed for foo"}; !slices.Equal(sent, expected) {
+		t.Errorf("expected messages: %q; got: %q", expected, sent)
 	}
 }
 
@@ -433,9 +522,10 @@ func TestStalledServer(t *testing.T) {
 	defer srv.Close()
 	defer close(stall)
 
-	if httpClient.Timeout == 0 {
+	if httpClient.Timeout == 0 || packagesClient.Timeout == 0 {
 		t.Error("requests have no timeout")
 	}
+	setFlag(t, retryPause, time.Millisecond)
 	setFlag(t, &httpClient.Timeout, 50*time.Millisecond)
 
 	for _, path := range []string{"/header", "/body"} {
@@ -553,6 +643,7 @@ func TestOnceFollow(t *testing.T) {
 	}
 
 	i.site.repair("/packages.json.br")
+	i.site.breakPageOnce("/packages.json.br", 503)
 	run(0, 0)
 
 	args[1] = "nobody"

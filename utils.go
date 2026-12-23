@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -59,7 +60,43 @@ func fetchLog(ctx context.Context, url string) ([]byte, error) {
 	return fetch(ctx, url, func(r io.Reader) ([]byte, error) { return readEnds(r, maxLogPart) })
 }
 
-func fetch(ctx context.Context, url string, read func(io.Reader) ([]byte, error)) ([]byte, error) {
+func fetch(ctx context.Context, url string, read func(io.Reader) ([]byte, error)) (body []byte, err error) {
+	err = retryOnce(url, func() error {
+		body, err = tryFetch(ctx, url, read)
+		return err
+	})
+
+	return body, err
+}
+
+// retryOnce calls get again after a pause if it failed in a way that might be over by then.
+func retryOnce(url string, get func() error) error {
+	err := get()
+	if !isTemporary(err) {
+		return err
+	}
+
+	slog.Warn("request failed, trying once more", "url", url, "err", err, "pause", *retryPause)
+	time.Sleep(*retryPause)
+
+	return get()
+}
+
+func isTemporary(err error) bool {
+	if e, ok := errors.AsType[*HTTPError](err); ok {
+		return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	}
+
+	return isTimeout(err)
+}
+
+func isTimeout(err error) bool {
+	e, ok := errors.AsType[net.Error](err)
+
+	return ok && e.Timeout()
+}
+
+func tryFetch(ctx context.Context, url string, read func(io.Reader) ([]byte, error)) ([]byte, error) {
 	req, err := newReqWithUA(ctx, url)
 	if err != nil {
 		return nil, err
@@ -137,6 +174,10 @@ func fatal(err error) {
 // TODO: log duration of the whole thing to Info
 // Fetches the packages.json.br, unpacks it and parses it.
 func fetchPackagesJSON(ctx context.Context) error {
+	return retryOnce(*packagesURL, func() error { return tryFetchPackagesJSON(ctx) })
+}
+
+func tryFetchPackagesJSON(ctx context.Context) error {
 	slog.Debug("downloading packages.json.br")
 
 	start := time.Now()
@@ -148,7 +189,7 @@ func fetchPackagesJSON(ctx context.Context) error {
 	if packagesETag != "" {
 		req.Header.Set("If-None-Match", packagesETag)
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := packagesClient.Do(req)
 	if err != nil {
 		return err
 	}

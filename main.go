@@ -28,12 +28,17 @@ var dbPath = flag.String("db", "data.db", "Path to the DB file")
 var checkErrorsTickerOpt = flag.Duration("timers.check-errors", 24*time.Hour, "How often to check for new errors")
 var jsonTickerOpt = flag.Duration("timers.fetch-packages", 5*time.Minute, "How often to fetch packages.json.br")
 var once = flag.Bool("once", false, "Check for new errors once, and exit. Fails if something could not be checked or sent")
+var retryPause = flag.Duration("retry-pause", 10*time.Second, "How long to wait before trying a request again, which happens once after a timeout or HTTP status 429 or 5xx")
 var debug = flag.Bool("debug", false, "Enable debug logging")
 
 var db *sql.DB
 
-// The timeout includes reading the body, so that a stalled server cannot block everything.
-var httpClient = &http.Client{Timeout: 2 * time.Minute}
+// The timeouts include reading the body, so that a stalled server cannot block everything.
+var (
+	httpClient = &http.Client{Timeout: 30 * time.Second}
+	// packages.json.br is a lot larger than the pages of the log site.
+	packagesClient = &http.Client{Timeout: 2 * time.Minute}
+)
 
 // TODO: rename last_visited to last_log_date?
 // Ensure invariant: a subscription can't be added before the corresponding package has had its last_visited column set.
@@ -157,6 +162,10 @@ func checkErrors(ctx context.Context, n appriseNotifier) error {
 	var errs []error
 	if err := storeAttrPaths(ctx, *mainURL); err != nil {
 		errs = append(errs, fmt.Errorf("fetching the list of packages: %w", err))
+		if isTimeout(err) {
+			// The other pages would most likely time out one after the other, too.
+			return errors.Join(append(errs, n.flush(ctx))...)
+		}
 	}
 	errs = append(errs, syncAppriseSubs(ctx), updateSubs(ctx), n.flush(ctx))
 
