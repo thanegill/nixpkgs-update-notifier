@@ -331,6 +331,21 @@ func dryRunApprise(ctx context.Context, w io.Writer) error {
 	if err := errors.Join(fetchFollowed(ctx), checkErrors(ctx, n)); err != nil {
 		return err
 	}
+	// Print the messages that later runs would send, too.
+	for {
+		fs, _, err := queuedFailures(ctx)
+		if err != nil {
+			return err
+		}
+		if len(fs) == 0 {
+			break
+		}
+		fmt.Fprintln(w)
+		if err := n.flush(ctx); err != nil {
+			return err
+		}
+	}
+
 	if !sent {
 		fmt.Fprintln(w, "No failures")
 	}

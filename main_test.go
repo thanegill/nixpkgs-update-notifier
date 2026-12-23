@@ -512,6 +512,29 @@ func TestDryRunReportsFetchErrors(t *testing.T) {
 	}
 }
 
+func TestDryRunPrintsAllFailures(t *testing.T) {
+	i := newInstance(t)
+	pages := []string{}
+	names := []string{}
+	for n := range maxFailuresPerMessage + 2 {
+		name := fmt.Sprintf("foo%03d", n)
+		names = append(names, name)
+		pages = append(pages, name+"/")
+		i.site.set("/"+name, listing("2000-01-01.log"))
+		i.site.set("/"+name+"/2000-01-01.log", failingLog)
+	}
+	i.site.set("/", listing(pages...))
+	i.packages = strings.Join(names, ",")
+
+	code, output := i.run("-apprise.dry-run")
+	if n := strings.Count(output, "Package: "); code != 0 || n != len(names) {
+		t.Errorf("exit code %d, %d failures: %s", code, n, output)
+	}
+	if !strings.Contains(output, "and 2 more, in the next message\n\nSubject: nixpkgs-update: 2 failures\n") {
+		t.Errorf("no second message: %s", output)
+	}
+}
+
 func TestUnknownMaintainer(t *testing.T) {
 	stubMaintainerIndex()
 	if err := setupDB(ctx, ":memory:"); err != nil {
