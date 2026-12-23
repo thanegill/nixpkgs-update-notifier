@@ -140,7 +140,7 @@ func fetchPackagesJSON(ctx context.Context) error {
 	slog.Debug("downloading packages.json.br")
 
 	start := time.Now()
-	req, err := newReqWithUA(ctx, packagesURL)
+	req, err := newReqWithUA(ctx, *packagesURL)
 	if err != nil {
 		return err
 	}

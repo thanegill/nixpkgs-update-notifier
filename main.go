@@ -23,10 +23,11 @@ import (
 )
 
 var mainURL = flag.String("url", "https://nixpkgs-update-logs.nixos.org", "Webpage with logs")
+var packagesURL = flag.String("packages-url", "https://channels.nixos.org/nixos-unstable/packages.json.br", "URL of the packages.json.br of a channel")
 var dbPath = flag.String("db", "data.db", "Path to the DB file")
 var checkErrorsTickerOpt = flag.Duration("timers.check-errors", 24*time.Hour, "How often to check for new errors")
 var jsonTickerOpt = flag.Duration("timers.fetch-packages", 5*time.Minute, "How often to fetch packages.json.br")
-var once = flag.Bool("once", false, "Check for new errors once, and exit. Fails if a notification could not be sent")
+var once = flag.Bool("once", false, "Check for new errors once, and exit. Fails if something could not be checked or sent")
 var debug = flag.Bool("debug", false, "Enable debug logging")
 
 var db *sql.DB
@@ -40,8 +41,6 @@ var httpClient = &http.Client{Timeout: 2 * time.Minute}
 //
 //go:embed db/schema.sql
 var ddl string
-
-const packagesURL = "https://channels.nixos.org/nixos-unstable/packages.json.br"
 
 // These are abstracted so that we can pass a different function in tests.
 type handlers struct {
@@ -68,6 +67,11 @@ func main() {
 	flag.Parse()
 
 	setupLogger()
+
+	// Flags after them would be ignored.
+	if flag.NArg() > 0 {
+		fatal(fmt.Errorf("unexpected arguments: %q", flag.Args()))
+	}
 
 	ctx := context.Background()
 
@@ -153,10 +157,8 @@ func checkErrors(ctx context.Context, n appriseNotifier) error {
 	var errs []error
 	if err := storeAttrPaths(ctx, *mainURL); err != nil {
 		errs = append(errs, fmt.Errorf("fetching the list of packages: %w", err))
-	} else {
-		errs = append(errs, syncAppriseSubs(ctx))
 	}
-	errs = append(errs, updateSubs(ctx), n.flush(ctx))
+	errs = append(errs, syncAppriseSubs(ctx), updateSubs(ctx), n.flush(ctx))
 
 	return errors.Join(errs...)
 }

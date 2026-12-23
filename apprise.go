@@ -57,7 +57,12 @@ func (n appriseNotifier) flush(ctx context.Context) error {
 	}
 
 	// Runs are not exactly spaced, so round to the nearest one. Otherwise a digest might be late by a whole run.
-	if age := time.Since(oldest); age < n.digest-*checkErrorsTickerOpt/2 {
+	slack := *checkErrorsTickerOpt / 2
+	if *once {
+		// The time between runs is not known.
+		slack = n.digest / 10
+	}
+	if age := time.Since(oldest); age < n.digest-slack {
 		slog.Info("collecting failures for digest", "failures", len(fs), "age", age)
 
 		return nil
@@ -68,8 +73,11 @@ func (n appriseNotifier) flush(ctx context.Context) error {
 		return fmt.Errorf("could not send notification about %d failures, will retry on next run: %w", len(fs), err)
 	}
 
-	if _, err := db.ExecContext(ctx, "DELETE FROM apprise_queue"); err != nil {
-		fatal(err)
+	// Others might have been added in the meantime.
+	for _, f := range fs[:min(len(fs), maxFailuresPerMessage)] {
+		if _, err := db.ExecContext(ctx, "DELETE FROM apprise_queue WHERE attr_path = ? AND log_date = ?", f.attrPath, f.date); err != nil {
+			fatal(err)
+		}
 	}
 
 	return nil
@@ -98,6 +106,12 @@ func queuedFailures(ctx context.Context) (fs []failure, oldest time.Time, err er
 	return fs, oldest, rows.Err()
 }
 
+// Failures beyond this are left for the next message.
+const maxFailuresPerMessage = 50
+
+// formatFailures describes the first failures, up to maxFailuresPerMessage.
+//
+// The excerpts are quoted, so that a log cannot fake another failure.
 func formatFailures(fs []failure) (title, body string) {
 	if len(fs) == 1 {
 		title = fmt.Sprintf("nixpkgs-update failed for %s", fs[0].attrPath)
@@ -106,11 +120,17 @@ func formatFailures(fs []failure) (title, body string) {
 	}
 
 	var b strings.Builder
-	for i, f := range fs {
+	for i, f := range fs[:min(len(fs), maxFailuresPerMessage)] {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
-		fmt.Fprintf(&b, "Package: %s\nVersion: %s\nLog: %s\n\n%s\n", f.attrPath, cmp.Or(f.version, "unknown"), f.url, f.excerpt)
+		fmt.Fprintf(&b, "Package: %s\nVersion: %s\nLog: %s\n", f.attrPath, cmp.Or(f.version, "unknown"), f.url)
+		if f.excerpt != "" {
+			fmt.Fprintf(&b, "\n> %s\n", strings.ReplaceAll(f.excerpt, "\n", "\n> "))
+		}
+	}
+	if more := len(fs) - maxFailuresPerMessage; more > 0 {
+		fmt.Fprintf(&b, "\n\nand %d more, in the next message\n", more)
 	}
 
 	return title, b.String()
@@ -177,8 +197,10 @@ func unsubscribeAppriseExcept(ctx context.Context, aps []string) {
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(aps)), ",")
 
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("DELETE FROM subscriptions WHERE attr_path NOT IN (%s)", placeholders), args...); err != nil {
-		fatal(err)
+	for _, table := range []string{"subscriptions", "apprise_queue"} {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE attr_path NOT IN (%s)", table, placeholders), args...); err != nil {
+			fatal(err)
+		}
 	}
 }
 

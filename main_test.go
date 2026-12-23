@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/andybalholm/brotli"
 )
 
 // With this set, the test binary acts as the program itself, so that tests can check its exit code.
@@ -512,4 +515,65 @@ func TestFetchLatestLogURL(t *testing.T) {
 			t.Errorf("expected: %v; got: %v", errNoLogs, err)
 		}
 	})
+}
+
+func TestOnceFollow(t *testing.T) {
+	i := newInstance(t)
+	i.packages = ""
+	var packages bytes.Buffer
+	w := brotli.NewWriter(&packages)
+	fmt.Fprint(w, `{"packages": {"foo": {"meta": {"maintainers": [{"github": "someone"}]}}, "bar": {"meta": {"maintainers": []}}}}`)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	i.site.set("/packages.json.br", packages.String())
+	args := []string{"-apprise.follow", "someone", "-packages-url", i.site.url + "/packages.json.br"}
+
+	run := func(expectedCode, expectedMessages int) string {
+		t.Helper()
+		code, output := i.run(args...)
+		if code != expectedCode || len(i.mail.received) != expectedMessages {
+			t.Errorf("exit code %d, %d messages: %s", code, len(i.mail.received), output)
+		}
+		for len(i.mail.received) > 0 {
+			<-i.mail.received
+		}
+		return output
+	}
+
+	run(0, 0)
+	i.fail("bar")
+	run(0, 0)
+
+	// Packages found by an earlier run are still checked
+	i.fail("foo")
+	i.site.breakPage("/packages.json.br", 503)
+	if output := run(1, 1); !strings.Contains(output, "fetching packages.json: HTTP error: 503") {
+		t.Errorf("unexpected output: %s", output)
+	}
+
+	i.site.repair("/packages.json.br")
+	run(0, 0)
+
+	args[1] = "nobody"
+	if output := run(1, 0); !strings.Contains(output, "no packages found for maintainer nobody") {
+		t.Errorf("unexpected output: %s", output)
+	}
+}
+
+func TestStrayArguments(t *testing.T) {
+	i := newInstance(t)
+	if code, output := i.run("bar", "-debug"); code != restartExitCode || !strings.Contains(output, "unexpected arguments") {
+		t.Errorf("exit code %d: %s", code, output)
+	}
+}
+
+func TestUserAgent(t *testing.T) {
+	req, err := newReqWithUA(ctx, "https://example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header.Get("User-Agent"); !strings.Contains(got, "/thanegill/") {
+		t.Errorf("not this fork: %s", got)
+	}
 }

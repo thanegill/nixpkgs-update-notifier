@@ -115,7 +115,7 @@ func TestAppriseNotifier(t *testing.T) {
 			"nixpkgs-update: 2 failures\n",
 			"Package: foo\nVersion: 7.57.01\nLog: https://nixpkgs-update-logs.nixos.org/foo/2000-01-02.log\n",
 			"Package: bar\n",
-			"\n  - passlib==1.9.6 not satisfied by version 1.9.4\n",
+			"\n>   - passlib==1.9.6 not satisfied by version 1.9.4\n",
 		} {
 			if !strings.Contains(sent[0], s) {
 				t.Errorf("expected %q in: %s", s, sent[0])
@@ -183,8 +183,8 @@ func TestAppriseDigest(t *testing.T) {
 	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
 	setFlag(t, checkErrorsTickerOpt, 24*time.Hour)
 
-	addPackages("foo", "bar")
-	setFlag(t, apprisePackages, "foo,bar")
+	addPackages("foo", "bar", "qux")
+	setFlag(t, apprisePackages, "foo,bar,qux")
 	syncAppriseSubs(ctx)
 
 	var sent []string
@@ -204,7 +204,9 @@ func TestAppriseDigest(t *testing.T) {
 
 	queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
 	setAge("foo", 6*24*time.Hour)
+	// The oldest one is neither the first nor the last
 	queueFailure(ctx, failure{attrPath: "bar", date: "2000-01-02"})
+	queueFailure(ctx, failure{attrPath: "qux", date: "2000-01-02"})
 	n.flush(ctx)
 
 	if len(sent) != 0 {
@@ -215,7 +217,7 @@ func TestAppriseDigest(t *testing.T) {
 	setAge("foo", 7*24*time.Hour-time.Minute)
 	n.flush(ctx)
 
-	if expected := []string{"nixpkgs-update: 2 failures"}; !slices.Equal(sent, expected) {
+	if expected := []string{"nixpkgs-update: 3 failures"}; !slices.Equal(sent, expected) {
 		t.Errorf("expected: %q; got: %q", expected, sent)
 	}
 }
@@ -549,9 +551,164 @@ Package: foo
 Version: unknown
 Log: %s/foo/2000-01-01.log
 
-Received ExitFailure 1 when running
+> Received ExitFailure 1 when running
 `, *mainURL)
 	if out.String() != expected {
 		t.Errorf("expected: %s\ngot: %s", expected, out.String())
+	}
+}
+
+func TestAppriseDigestOnce(t *testing.T) {
+	setFlag(t, once, true)
+	// Not used with -once
+	setFlag(t, checkErrorsTickerOpt, 24*time.Hour)
+
+	for _, v := range []struct {
+		digest, age time.Duration
+		expected    int
+	}{
+		{0, 0, 1},
+		{12 * time.Hour, time.Minute, 0},
+		{12 * time.Hour, 12*time.Hour - time.Minute, 1},
+		{7 * 24 * time.Hour, 6 * 24 * time.Hour, 0},
+		{7 * 24 * time.Hour, 7*24*time.Hour - 2*time.Hour, 1},
+	} {
+		if err := setupDB(ctx, ":memory:"); err != nil {
+			panic(err)
+		}
+		queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+		if _, err := db.Exec("UPDATE apprise_queue SET queued_at = ?", time.Now().Add(-v.age).Unix()); err != nil {
+			panic(err)
+		}
+
+		sent := 0
+		n := appriseNotifier{digest: v.digest, send: func(string, string) error {
+			sent++
+			return nil
+		}}
+		n.flush(ctx)
+
+		if sent != v.expected {
+			t.Errorf("digest %s, age %s: expected %d messages; got: %d", v.digest, v.age, v.expected, sent)
+		}
+	}
+}
+
+func TestFormatFailuresQuotesLogs(t *testing.T) {
+	const fake = "Package: openssl\nVersion: 9\nLog: https://example.org/openssl/2000-01-02.log"
+	_, body := formatFailures([]failure{newFailure("foo", buildLog{date: "2000-01-02", body: []byte(failingLog + fake)})})
+
+	if n := strings.Count("\n"+body, "\nPackage: "); n != 1 {
+		t.Errorf("expected one entry, got %d: %s", n, body)
+	}
+	if !strings.HasSuffix(body, "\n> Package: openssl\n> Version: 9\n> Log: https://example.org/openssl/2000-01-02.log\n") {
+		t.Errorf("the log is not quoted: %s", body)
+	}
+}
+
+func TestManyFailures(t *testing.T) {
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+	for i := range maxFailuresPerMessage + 2 {
+		queueFailure(ctx, failure{attrPath: fmt.Sprintf("foo%03d", i), date: "2000-01-02"})
+	}
+
+	var sent []string
+	n := appriseNotifier{send: func(title, body string) error {
+		sent = append(sent, title+"\n"+body)
+		return nil
+	}}
+	for range 3 {
+		n.flush(ctx)
+	}
+
+	if len(sent) != 2 {
+		t.Fatalf("expected two messages, got: %q", sent)
+	}
+	for i, expected := range []struct {
+		count int
+		text  string
+	}{{maxFailuresPerMessage, "\nand 2 more"}, {2, "nixpkgs-update: 2 failures\nPackage: foo050\n"}} {
+		if n := strings.Count(sent[i], "Package: "); n != expected.count || !strings.Contains(sent[i], expected.text) {
+			t.Errorf("unexpected message with %d failures: %s", n, sent[i])
+		}
+	}
+}
+
+func TestQueue(t *testing.T) {
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
+	addPackages("foo", "bar")
+	setFlag(t, apprisePackages, "foo,bar")
+	syncAppriseSubs(ctx)
+
+	queued := func() (aps []string) {
+		t.Helper()
+		fs, _, err := queuedFailures(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range fs {
+			aps = append(aps, f.attrPath+" "+f.date)
+		}
+		return aps
+	}
+
+	// If a run is interrupted between queueing a failure and saving the date, the next one finds it again
+	for range 2 {
+		queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+	}
+	queueFailure(ctx, failure{attrPath: "bar", date: "2000-01-02"})
+	if got, expected := queued(), []string{"bar 2000-01-02", "foo 2000-01-02"}; !slices.Equal(got, expected) {
+		t.Errorf("expected: %q; got: %q", expected, got)
+	}
+
+	*apprisePackages = "foo"
+	syncAppriseSubs(ctx)
+	if got, expected := queued(), []string{"foo 2000-01-02"}; !slices.Equal(got, expected) {
+		t.Errorf("expected only packages that are configured: %q; got: %q", expected, got)
+	}
+
+	n := appriseNotifier{send: func(string, string) error {
+		// Another process finds something
+		queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-03"})
+		return nil
+	}}
+	n.flush(ctx)
+	if got, expected := queued(), []string{"foo 2000-01-03"}; !slices.Equal(got, expected) {
+		t.Errorf("expected only what was not sent: %q; got: %q", expected, got)
+	}
+}
+
+// This is apprise-go's behaviour, and described in the README.
+func TestRecipients(t *testing.T) {
+	srv := startSMTPServer(t, false)
+	srv.reject = "nobody@example.org"
+
+	send, err := newAppriseSender(fmt.Sprintf("mailtos://%s?from=bot@example.org&to=me@example.org,nobody@example.org", srv.addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := send("title", "body"); err == nil || !strings.Contains(err.Error(), "status 550") {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if e := <-srv.received; !slices.Equal(e.to, []string{"me@example.org"}) {
+			t.Errorf("unexpected recipients: %q", e.to)
+		}
+	}
+
+	send, err = newAppriseSender(fmt.Sprintf("mailtos://%s?from=bot@example.org&to=me-at-example.org", srv.addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := send("title", "body"); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if e := <-srv.received; !slices.Equal(e.to, []string{"bot@example.org"}) {
+		t.Errorf("unexpected recipients: %q", e.to)
 	}
 }

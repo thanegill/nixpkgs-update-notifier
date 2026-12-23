@@ -38,6 +38,8 @@ type smtpServer struct {
 	received  chan email
 
 	tlsConfig *tls.Config
+	// A recipient to refuse.
+	reject string
 }
 
 func startSMTPServer(t *testing.T, implicitTLS bool) *smtpServer {
@@ -120,6 +122,11 @@ func (s *smtpServer) serve(conn net.Conn, encrypted bool) {
 			}
 			reply("235 ok")
 		case "RCPT":
+			if s.reject != "" && strings.Contains(arg, s.reject) {
+				reply("550 no such user")
+
+				continue
+			}
 			e.to = append(e.to, strings.Trim(strings.TrimPrefix(arg, "TO:"), "<>"))
 			reply("250 ok")
 		case "DATA":
