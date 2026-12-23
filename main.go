@@ -24,6 +24,7 @@ var mainURL = flag.String("url", "https://nixpkgs-update-logs.nix-community.org"
 var dbPath = flag.String("db", "data.db", "Path to the DB file")
 var checkErrorsTickerOpt = flag.Duration("timers.check-errors", 24*time.Hour, "How often to check for new errors")
 var jsonTickerOpt = flag.Duration("timers.fetch-packages", 5*time.Minute, "How often to fetch packages.json.br")
+var once = flag.Bool("once", false, "Check for new errors once, and exit. Fails if a notification could not be sent")
 var debug = flag.Bool("debug", false, "Enable debug logging")
 
 var db *sql.DB
@@ -92,6 +93,18 @@ func main() {
 	}
 	defer db.Close()
 
+	if *once {
+		if *appriseFollow != "" {
+			fetchPackagesJSON(ctx)
+		}
+		if err := checkErrors(ctx, n); err != nil {
+			db.Close()
+			os.Exit(1)
+		}
+
+		return
+	}
+
 	updateTicker := time.NewTicker(*checkErrorsTickerOpt)
 	optimizeTicker := time.NewTicker(24 * time.Hour)
 	jsonTicker := time.NewTicker(*jsonTickerOpt)
@@ -102,13 +115,13 @@ func main() {
 	if *appriseFollow != "" {
 		fetchPackagesJSON(ctx)
 	}
-	checkErrors(ctx, n)
+	_ = checkErrors(ctx, n)
 
 	for {
 		select {
 		case <-updateTicker.C:
 			slog.Info("new ticker run")
-			checkErrors(ctx, n)
+			_ = checkErrors(ctx, n)
 		case <-jsonTicker.C:
 			// NOTE: in theory, this could be done in a goroutine, but in practice,
 			// the program is idling so often that it's not really necessary.
@@ -124,11 +137,13 @@ func main() {
 	}
 }
 
-func checkErrors(ctx context.Context, n appriseNotifier) {
+// It returns an error if a notification could not be sent, which it has already logged.
+func checkErrors(ctx context.Context, n appriseNotifier) error {
 	storeAttrPaths(ctx, *mainURL)
 	updateSubs(ctx)
 	syncAppriseSubs(ctx)
-	n.flush(ctx)
+
+	return n.flush(ctx)
 }
 
 // scrapes the main page, saving package names to db

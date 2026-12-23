@@ -45,32 +45,34 @@ func queueFailure(ctx context.Context, f failure) {
 }
 
 // If sending fails, the queue is left as is, to be retried on the next run.
-func (n appriseNotifier) flush(ctx context.Context) {
+func (n appriseNotifier) flush(ctx context.Context) error {
 	fs, oldest, err := queuedFailures(ctx)
 	if err != nil {
 		fatal(err)
 	}
 	if len(fs) == 0 {
-		return
+		return nil
 	}
 
 	// Runs are not exactly spaced, so round to the nearest one. Otherwise a digest might be late by a whole run.
 	if age := time.Since(oldest); age < n.digest-*checkErrorsTickerOpt/2 {
 		slog.Info("collecting failures for digest", "failures", len(fs), "age", age)
 
-		return
+		return nil
 	}
 
 	title, body := formatFailures(fs)
 	if err := n.send(title, body); err != nil {
 		slog.Error("could not send notification, will retry on next run", "failures", len(fs), "err", err)
 
-		return
+		return err
 	}
 
 	if _, err := db.ExecContext(ctx, "DELETE FROM apprise_queue"); err != nil {
 		fatal(err)
 	}
+
+	return nil
 }
 
 // queuedFailures also returns when the oldest one was queued.
@@ -300,7 +302,9 @@ func dryRunApprise(ctx context.Context, w io.Writer) error {
 	}
 	syncAppriseSubs(ctx)
 	updateSubs(ctx)
-	n.flush(ctx)
+	if err := n.flush(ctx); err != nil {
+		return err
+	}
 
 	if !sent {
 		fmt.Fprintln(w, "No failures")

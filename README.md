@@ -22,6 +22,7 @@ As it contains a password, the URL is only read from a file, or from the environ
 - All failures found in a run are sent as one message. Use `-apprise.digest 168h` to send at most one per week.
 - You are only notified about logs that are newer than your subscription.
 - If sending fails, it is tried again on the next run (see `-timers.check-errors`).
+- `-once` checks for failures once and exits, e.g. to run it from a systemd timer. It fails if a message could not be sent.
 - `-apprise.test` sends a test message.
 - `-apprise.dry-run` prints a message with all packages that are currently failing, instead of sending it.
 
