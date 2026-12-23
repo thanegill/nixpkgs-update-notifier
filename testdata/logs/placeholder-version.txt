@@ -1,0 +1,82 @@
+Running nixpkgs-update (https://github.com/NixOS/infra/blob/main/non-critical-infra/modules/nixpkgs-update/README.md) with UPDATE_INFO: python3Packages.pyppeteer-ng 0 -> 1
+attrpath: python3Packages.pyppeteer-ng
+Checking auto update branch...
+[version] 
+[version] skipping because derivation has updateScript
+[rustCrateVersion] 
+[rustCrateVersion] No cargoHash found
+[golangModuleVersion] 
+[golangModuleVersion] Not a buildGoModule package with vendorHash
+[npmDepsVersion] 
+[npmDepsVersion] No npmDepsHash
+[updateScript] 
+[updateScript] Success
+[updateScript] this derivation will be built:
+  /nix/store/q9nry5qnqnfln852wvdrv0w1724vzs94-packages.json.drv
+building '/nix/store/q9nry5qnqnfln852wvdrv0w1724vzs94-packages.json.drv'...
+
+Going to be running update for following packages:
+ - python3.14-pyppeteer-ng-2.0.0rc13
+
+Press Enter key to continue...
+Running update for:
+Enqueuing group of 1 packages
+ - python3.14-pyppeteer-ng-2.0.0rc13: UPDATING ...
+ - python3.14-pyppeteer-ng-2.0.0rc13: DONE.
+
+Packages updated!
+
+Diff after rewrites:
+diff --git a/pkgs/development/python-modules/pyppeteer-ng/default.nix b/pkgs/development/python-modules/pyppeteer-ng/default.nix
+index 4f3250419b03..580cf4fb6589 100644
+--- a/pkgs/development/python-modules/pyppeteer-ng/default.nix
++++ b/pkgs/development/python-modules/pyppeteer-ng/default.nix
+@@ -25,14 +25,14 @@
+ 
+ buildPythonPackage rec {
+   pname = "pyppeteer-ng";
+-  version = "2.0.0rc13";
++  version = "2.0.1";
+   pyproject = true;
+ 
+   src = fetchFromGitHub {
+     owner = "dgtlmoon";
+     repo = "pyppeteer-ng";
+     tag = version;
+-    hash = "sha256-zx3uzD0y5FIw2ZWU3fPzY3nmnuhLRo7Ml+rTY1HUA9Q=";
++    hash = "sha256-whCTTpQGT5GtXSS42HHmucNOq9rcZsKKxge3GD0OT/I=";
+   };
+ 
+   postPatch = ''
+
+No auto update branch exists
+Received ExitFailure 1 when running
+Raw command: nix-build --option sandbox true --arg config "{ allowUnfree = true; allowAliases = false; }" --arg overlays "[ ]" -A python3Packages.pyppeteer-ng
+nix build failed.
+got build log for 'python3Packages.pyppeteer-ng' from 'daemon'
+Sourcing python-remove-tests-dir-hook
+Sourcing python-catch-conflicts-hook.sh
+Sourcing python-remove-bin-bytecode-hook.sh
+Sourcing pypa-build-hook
+Using pypaBuildPhase
+Sourcing python-runtime-deps-check-hook
+Using pythonRuntimeDepsCheckHook
+Sourcing pypa-install-hook
+Using pypaInstallPhase
+Sourcing python-imports-check-hook.sh
+Using pythonImportsCheckPhase
+Sourcing python-metadata-check-hook.sh
+Using pythonMetadataCheckPhase
+Sourcing python-namespaces-hook
+Sourcing python-catch-conflicts-hook.sh
+Sourcing pytest-check-hook
+Using pytestCheckPhase
+Running phase: unpackPhase
+@nix { "action": "setPhase", "phase": "unpackPhase" }
+unpacking source archive /nix/store/0dx13xp2y6jmv0zs2gly43c4hij6ak7d-source
+source root is source
+setting SOURCE_DATE_EPOCH to timestamp 315619200 of file "source/utils/generate_protocol_types.py"
+Running phase: patchPhase
+@nix { "action": "setPhase", "phase": "patchPhase" }
+substituteStream() in derivation python3.14-pyppeteer-ng-2.0.1: ERROR: pattern typing_inspect\ =\ \{\ version\ =\"\^0.5.0\" doesn't match anything in file 'pyproject.toml'
+ 

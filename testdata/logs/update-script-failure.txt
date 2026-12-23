@@ -1,0 +1,64 @@
+Running nixpkgs-update (https://github.com/NixOS/infra/blob/main/non-critical-infra/modules/nixpkgs-update/README.md) with UPDATE_INFO: python3Packages.panzi-json-logic 0 -> 1
+attrpath: python3Packages.panzi-json-logic
+Checking auto update branch...
+[version] 
+[version] skipping because derivation has updateScript
+[rustCrateVersion] 
+[rustCrateVersion] No cargoHash found
+[golangModuleVersion] 
+[golangModuleVersion] Not a buildGoModule package with vendorHash
+[npmDepsVersion] 
+[npmDepsVersion] No npmDepsHash
+[updateScript] 
+[updateScript] Failed with exit code 1
+this derivation will be built:
+  /nix/store/zdgh5b4j0axf45s1lfg7p9p6nvzwib42-packages.json.drv
+building '/nix/store/zdgh5b4j0axf45s1lfg7p9p6nvzwib42-packages.json.drv'...
+
+Going to be running update for following packages:
+ - python3.14-panzi-json-logic-1.0.1
+
+Press Enter key to continue...
+Running update for:
+Enqueuing group of 1 packages
+ - python3.14-panzi-json-logic-1.0.1: UPDATING ...
+ - python3.14-panzi-json-logic-1.0.1: ERROR
+
+--- SHOWING ERROR LOG FOR python3.14-panzi-json-logic-1.0.1 ----------------------
+
++ name=
++ pname=
++ version=
++ attr_path=
++ version_lister='/nix/store/acqjld4gw4mmw6mp0v29xwkm962i3i3q-common-updater-scripts/bin/list-git-tags '
++ allowed_versions=
++ ignored_versions=
++ rev_prefix=
++ rev_suffix=
++ odd_unstable=
++ patchlevel_unstable=
++ [[ -n '' ]]
++ name=python3.14-panzi-json-logic-1.0.1
++ [[ -n '' ]]
++ pname=panzi-json-logic
++ [[ -n '' ]]
++ version=1.0.1
++ [[ -n '' ]]
++ attr_path=python3Packages.panzi-json-logic
++ echo '# python3.14-panzi-json-logic-1.0.1'
+++ sh -c '/nix/store/acqjld4gw4mmw6mp0v29xwkm962i3i3q-common-updater-scripts/bin/list-git-tags  --pname=panzi-json-logic --attr-path=python3Packages.panzi-json-logic --file="update-git-commits.txt"'
++ tags=$'v1.0.0\nv1.0.1'
++ for tag in $tags
++ echo $'#\tfound panzi-json-logic version: v1.0.0'
++ for tag in $tags
++ echo $'#\tfound panzi-json-logic version: v1.0.1'
++ '[' -n '' ']'
++ '[' -n '' ']'
+++ /nix/store/pmdmv5gj97smzc0c41x1lf7qvw57qjgq-gnugrep-3.12/bin/grep '^[0-9]'
+++ echo $'v1.0.0\nv1.0.1'
++ tags=
+
+
+--- SHOWING ERROR LOG FOR python3.14-panzi-json-logic-1.0.1 ----------------------
+The update script for python3.14-panzi-json-logic-1.0.1 failed with exit code 1
+

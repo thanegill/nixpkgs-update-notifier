@@ -8,13 +8,6 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
-// failure describes the latest log of a package, when it contains an error.
-type failure struct {
-	attrPath string
-	date     string
-	url      string
-}
-
 // notifier tells the subscribers of a package that its update failed.
 type notifier interface {
 	// notify is called once for each new failure.

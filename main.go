@@ -217,7 +217,7 @@ func updateSubs(ctx context.Context) {
 		if log.date > lv {
 			if log.failed {
 				slog.Info("new log", "err", true, "url", logURL(ap, log.date))
-				f := failure{attrPath: ap, date: log.date, url: logURL(ap, log.date)}
+				f := newFailure(ap, log)
 				for _, n := range notifiers {
 					n.notify(ctx, f)
 				}
@@ -239,6 +239,7 @@ type buildLog struct {
 	date string
 	// Whether the log contains an error.
 	failed bool
+	body   []byte
 }
 
 // Given a package URL, it returns the latest log.
@@ -263,7 +264,7 @@ func fetchLatestLog(ctx context.Context, url string) (buildLog, error) {
 		return buildLog{}, err
 	}
 
-	return buildLog{date: getDate(purl), failed: regexes.Error().Match(body)}, nil
+	return buildLog{date: getDate(purl), failed: regexes.Error().Match(body), body: body}, nil
 }
 
 var errNoLogs = errors.New("no logs found")

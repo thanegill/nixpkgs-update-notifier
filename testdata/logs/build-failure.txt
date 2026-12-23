@@ -1,0 +1,86 @@
+Running nixpkgs-update (https://github.com/NixOS/infra/blob/main/non-critical-infra/modules/nixpkgs-update/README.md) with UPDATE_INFO: gam 7.43.04 -> 7.57.01 https://github.com/GAM-team/GAM/releases
+attrpath: gam
+Checking auto update branch...
+[version] 
+[version] skipping because derivation has updateScript
+[rustCrateVersion] 
+[rustCrateVersion] No cargoHash found
+[golangModuleVersion] 
+[golangModuleVersion] Not a buildGoModule package with vendorHash
+[npmDepsVersion] 
+[npmDepsVersion] No npmDepsHash
+[updateScript] 
+[updateScript] Success
+[updateScript] this derivation will be built:
+  /nix/store/c6r5i5kxf7nppkcr7jqcp6g8awvi487w-packages.json.drv
+building '/nix/store/c6r5i5kxf7nppkcr7jqcp6g8awvi487w-packages.json.drv'...
+
+Going to be running update for following packages:
+ - gam-7.43.04
+
+Press Enter key to continue...
+Running update for:
+Enqueuing group of 1 packages
+ - gam-7.43.04: UPDATING ...
+ - gam-7.43.04: DONE.
+
+Packages updated!
+
+Diff after rewrites:
+diff --git a/pkgs/by-name/ga/gam/package.nix b/pkgs/by-name/ga/gam/package.nix
+index f41d7c0b4c70..ba5738761cbf 100644
+--- a/pkgs/by-name/ga/gam/package.nix
++++ b/pkgs/by-name/ga/gam/package.nix
+@@ -10,14 +10,14 @@
+ 
+ python3.pkgs.buildPythonApplication (finalAttrs: {
+   pname = "gam";
+-  version = "7.43.04";
++  version = "7.57.01";
+   pyproject = true;
+ 
+   src = fetchFromGitHub {
+     owner = "GAM-team";
+     repo = "GAM";
+     tag = "v${finalAttrs.version}";
+-    hash = "sha256-toAYDYkgBuhHaUbMnhSWPRDkhB5C/a0xQVMPTZj9xXM=";
++    hash = "sha256-WRTXEOmSNxWRB0EKgO81c5oRWvJUlt1adRJtIpi2+uw=";
+   };
+ 
+   build-system = [ python3.pkgs.hatchling ];
+
+No auto update branch exists
+Received ExitFailure 1 when running
+Raw command: nix-build --option sandbox true --arg config "{ allowUnfree = true; allowAliases = false; }" --arg overlays "[ ]" -A gam
+nix build failed.
+@nix { "action": "setPhase", "phase": "patchPhase" }
+Running phase: updateAutotoolsGnuConfigScriptsPhase
+@nix { "action": "setPhase", "phase": "updateAutotoolsGnuConfigScriptsPhase" }
+Running phase: configurePhase
+@nix { "action": "setPhase", "phase": "configurePhase" }
+no configure script, doing nothing
+Running phase: buildPhase
+@nix { "action": "setPhase", "phase": "buildPhase" }
+Executing pypaBuildPhase
+Creating a wheel...
+pypa build flags: --no-isolation --outdir dist/ --wheel
+[1m* Getting build dependencies for wheel...[0m
+[1m* Building wheel...[0m
+[1m[92mSuccessfully built [4mgam7-7.57.1-py3-none-any.whl[0m[1m[92m[0m
+Finished creating a wheel...
+Finished executing pypaBuildPhase
+Running phase: pythonRuntimeDepsCheckHook
+@nix { "action": "setPhase", "phase": "pythonRuntimeDepsCheckHook" }
+Executing pythonRuntimeDepsCheck
+Checking runtime dependencies for gam7-7.57.1-py3-none-any.whl
+  - chardet==7.7.0 not satisfied by version 5.2.0
+  - cryptography==51.0.0 not satisfied by version 50.0.2
+  - filelock==4.3.2 not satisfied by version 4.2.4
+  - google-api-python-client==2.203.0 not satisfied by version 2.199.0
+  - google-auth-httplib2==0.4.4 not satisfied by version 0.3.0
+  - google-auth-oauthlib==1.5.0 not satisfied by version 1.4.0
+  - google-auth==2.63.3 not satisfied by version 2.57.0
+  - lxml==6.2.1 not satisfied by version 6.1.3
+  - modern-httplib2 not installed
+  - passlib==1.9.6 not satisfied by version 1.9.4
+ 
