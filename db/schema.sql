@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 
 CREATE TABLE IF NOT EXISTS packages (
   attr_path TEXT PRIMARY KEY,
-  last_visited TEXT, -- "" if the package had no logs
+  last_visited TEXT, -- "" if the next log is new, whatever its date
   listed INTEGER NOT NULL DEFAULT TRUE -- whether the log site still has it
 ) STRICT;
 

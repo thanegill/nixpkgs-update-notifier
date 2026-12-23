@@ -259,6 +259,10 @@ func updateSubs(ctx context.Context) error {
 			if log.failed {
 				slog.Info("new log", "err", true, "url", logURL(ap, log.date))
 				queueFailure(ctx, newFailure(ap, log))
+			} else if mayGrow(log.date) {
+				slog.Info("new log, will be read again because it might not be complete", "url", logURL(ap, log.date))
+
+				continue
 			} else {
 				slog.Info("new log", "err", false, "url", logURL(ap, log.date))
 			}
@@ -360,13 +364,28 @@ func fetchListing(ctx context.Context, url string) (hrefs []string, err error) {
 	return hrefs, nil
 }
 
-// Given a URL of a package, it returns the date of the latest log.
+// The log site shows logs while they are being written. This is how long after
+// the start of the day in its name a log is considered complete, i.e. the bot
+// has at least a day for a package.
+const maxLogAge = 48 * time.Hour
+
+func mayGrow(date string) bool {
+	start, err := time.Parse(time.DateOnly, date)
+
+	return err == nil && time.Since(start) < maxLogAge
+}
+
+// Given a URL of a package, it returns the date of the latest log, whose failure is not new.
+//
+// If that log might still fail, it returns "", so that it is new on the next check.
 func fetchLatestLogDate(ctx context.Context, url string) (string, error) {
-	slog.Debug("fetching latest log date", "url", url)
-	lurl, err := fetchLatestLogURL(ctx, url)
+	log, err := fetchLatestLog(ctx, url)
 	if err != nil {
 		return "", err
 	}
+	if !log.failed && mayGrow(log.date) {
+		return "", nil
+	}
 
-	return getDate(lurl), nil
+	return log.date, nil
 }

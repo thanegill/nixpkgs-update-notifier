@@ -316,6 +316,51 @@ func TestFirstLogOfPackage(t *testing.T) {
 	i.expect(0, "nixpkgs-update failed for foo")
 }
 
+func TestLogThatIsStillWritten(t *testing.T) {
+	today := time.Now().UTC().Format(time.DateOnly)
+	page := listing("2000-01-01.log", today+".log")
+	log := "/foo/" + today + ".log"
+
+	t.Run("new log", func(t *testing.T) {
+		i := newInstance(t)
+		i.expect(0)
+
+		i.site.set("/foo", page)
+		i.site.set(log, "Running nixpkgs-update\n")
+		i.expect(0)
+		i.site.set(log, "Running nixpkgs-update\n"+failingLog)
+		i.expect(0, "nixpkgs-update failed for foo")
+		i.expect(0)
+	})
+
+	t.Run("at the time of the subscription", func(t *testing.T) {
+		i := newInstance(t)
+		i.site.set("/foo", page)
+		i.site.set(log, "Running nixpkgs-update\n")
+		i.expect(0)
+
+		i.site.set(log, "Running nixpkgs-update\n"+failingLog)
+		i.expect(0, "nixpkgs-update failed for foo")
+		i.expect(0)
+	})
+
+	t.Run("failed before the subscription", func(t *testing.T) {
+		i := newInstance(t)
+		i.site.set("/foo", page)
+		i.site.set(log, failingLog)
+		i.expect(0)
+		i.expect(0)
+	})
+}
+
+func TestMayGrow(t *testing.T) {
+	for days, expected := range map[int]bool{0: true, 1: true, 2: false, 10: false} {
+		if got := mayGrow(time.Now().UTC().AddDate(0, 0, -days).Format(time.DateOnly)); got != expected {
+			t.Errorf("%d days ago: expected: %v; got: %v", days, expected, got)
+		}
+	}
+}
+
 func TestDryRunReportsFetchErrors(t *testing.T) {
 	i := newInstance(t)
 	if code, output := i.run("-apprise.dry-run"); code != 0 || !strings.Contains(output, "No failures") {
