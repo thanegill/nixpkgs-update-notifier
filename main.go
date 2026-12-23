@@ -12,20 +12,13 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/antchfx/htmlquery"
 	"github.com/asymmetric/nixpkgs-update-notifier/regexes"
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/net/html"
-	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/event"
-	"maunium.net/go/mautrix/id"
 )
-
-var matrixHomeserver = flag.String("matrix.homeserver", "matrix.org", "Matrix homeserver for the bot account")
-var matrixUsername = flag.String("matrix.username", "", "Matrix bot username (default: don't connect to Matrix)")
 
 var mainURL = flag.String("url", "https://nixpkgs-update-logs.nix-community.org", "Webpage with logs")
 var dbPath = flag.String("db", "data.db", "Path to the DB file")
@@ -33,13 +26,9 @@ var checkErrorsTickerOpt = flag.Duration("timers.check-errors", 24*time.Hour, "H
 var jsonTickerOpt = flag.Duration("timers.fetch-packages", 5*time.Minute, "How often to fetch packages.json.br")
 var debug = flag.Bool("debug", false, "Enable debug logging")
 
-var clients = struct {
-	db     *sql.DB
-	http   *http.Client
-	matrix *mautrix.Client
-}{
-	http: &http.Client{},
-}
+var db *sql.DB
+
+var httpClient = &http.Client{}
 
 // TODO: rename last_visited to last_log_date?
 // Ensure invariant: a subscription can't be added before the corresponding package has had its last_visited column set.
@@ -56,8 +45,6 @@ type handlers struct {
 	logFetcher func(context.Context, string) (buildLog, error)
 	// Fetches last log date for a URL.
 	dateFetcher func(context.Context, string) (string, error)
-	// Sends messages to  a user via Matrix.
-	sender func(context.Context, string, id.RoomID) (*mautrix.RespSendEvent, error)
 }
 
 var h handlers
@@ -65,14 +52,11 @@ var h handlers
 // Populated by fetchPackagesJSON.
 var mIndex maintainerIndex
 
-var mu sync.RWMutex
-
 func init() {
 	// default handlers
 	h = handlers{
 		logFetcher:  fetchLatestLog,
 		dateFetcher: fetchLatestLogDate,
-		sender:      sendMarkdown,
 	}
 }
 
@@ -98,79 +82,53 @@ func main() {
 		return
 	}
 
-	if n, err := setupApprise(); err != nil {
+	n, err := setupApprise()
+	if err != nil {
 		fatal(err)
-	} else if n != nil {
-		notifiers = append(notifiers, n)
-	}
-	if *matrixUsername != "" {
-		notifiers = append(notifiers, matrixNotifier{})
-	}
-	if len(notifiers) == 0 {
-		fatal(errors.New("no notifications configured: set -matrix.username, or an Apprise URL"))
 	}
 
 	if err := setupDB(ctx, fmt.Sprintf("file:%s", *dbPath)); err != nil {
 		panic(err)
 	}
-	defer clients.db.Close()
-
-	if *matrixUsername != "" {
-		clients.matrix = setupMatrix()
-		go func() {
-			if err := clients.matrix.Sync(); err != nil {
-				panic(err)
-			}
-		}()
-	}
+	defer db.Close()
 
 	updateTicker := time.NewTicker(*checkErrorsTickerOpt)
 	optimizeTicker := time.NewTicker(24 * time.Hour)
 	jsonTicker := time.NewTicker(*jsonTickerOpt)
 	slog.Debug("delay set", "value", *checkErrorsTickerOpt)
 
-	// - fetch main page, add list of packages to mem
-	// - fetch last log of subscribed packages
-	// - enter infinite loop, block on queue
-	// wake on new item in queue
-	// item can be:
-	// - new url to parse
-	//   - if it's a non-log link, visit it and then add all log-links to the queue
-	//   - if it's a log-link, download log, check for errors, insert into db accordingly
-	// - fetch main page
-	// - new sub
-	// - new broken package, send to subbers
-
 	slog.Info("initialized", "delay", checkErrorsTickerOpt)
 
-	fetchPackagesJSON(ctx)
-	checkErrors(ctx)
+	if *appriseFollow != "" {
+		fetchPackagesJSON(ctx)
+	}
+	checkErrors(ctx, n)
 
 	for {
 		select {
 		case <-updateTicker.C:
 			slog.Info("new ticker run")
-			checkErrors(ctx)
+			checkErrors(ctx, n)
 		case <-jsonTicker.C:
 			// NOTE: in theory, this could be done in a goroutine, but in practice,
 			// the program is idling so often that it's not really necessary.
-			fetchPackagesJSON(ctx)
+			if *appriseFollow != "" {
+				fetchPackagesJSON(ctx)
+			}
 		case <-optimizeTicker.C:
 			slog.Info("optimizing DB")
-			if _, err := clients.db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
+			if _, err := db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
 				panic(err)
 			}
 		}
 	}
 }
 
-func checkErrors(ctx context.Context) {
+func checkErrors(ctx context.Context, n appriseNotifier) {
 	storeAttrPaths(ctx, *mainURL)
 	updateSubs(ctx)
-	if *appriseFollow != "" || *apprisePackages != "" {
-		syncAppriseSubs(ctx)
-	}
-	flushNotifiers(ctx)
+	syncAppriseSubs(ctx)
+	n.flush(ctx)
 }
 
 // scrapes the main page, saving package names to db
@@ -192,7 +150,7 @@ func storeAttrPaths(ctx context.Context, url string) {
 		if regexes.Ignore().MatchString(attrPath) {
 			continue
 		}
-		if _, err := clients.db.ExecContext(ctx, "INSERT OR IGNORE INTO packages(attr_path) VALUES (?)", attrPath); err != nil {
+		if _, err := db.ExecContext(ctx, "INSERT OR IGNORE INTO packages(attr_path) VALUES (?)", attrPath); err != nil {
 			fatal(err)
 		}
 	}
@@ -201,7 +159,7 @@ func storeAttrPaths(ctx context.Context, url string) {
 // Iterates over subscribed-to packages, and fetches their latest log, printing out whether it contained an error.
 // It also updates the packages.last_visited column.
 func updateSubs(ctx context.Context) {
-	rows, err := clients.db.QueryContext(ctx, "SELECT attr_path FROM subscriptions ORDER BY attr_path")
+	rows, err := db.QueryContext(ctx, "SELECT attr_path FROM subscriptions ORDER BY attr_path")
 	if err != nil {
 		fatal(err)
 	}
@@ -229,7 +187,7 @@ func updateSubs(ctx context.Context) {
 				if httpErr.StatusCode == http.StatusNotFound {
 					slog.Info("non-existent package detected, deleting it and related subscriptions", "attr_path", ap)
 
-					if _, err := clients.db.ExecContext(ctx, "DELETE FROM packages WHERE attr_path = ?", ap); err != nil {
+					if _, err := db.ExecContext(ctx, "DELETE FROM packages WHERE attr_path = ?", ap); err != nil {
 						fatal(err)
 					}
 				} else {
@@ -248,21 +206,18 @@ func updateSubs(ctx context.Context) {
 
 		// avoid duplicate notifications by ensuring we haven't already notified for this log
 		var lv string
-		if err := clients.db.QueryRowContext(ctx, "SELECT last_visited FROM packages WHERE attr_path = ?", ap).Scan(&lv); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT last_visited FROM packages WHERE attr_path = ?", ap).Scan(&lv); err != nil {
 			fatal(err)
 		}
 		if log.date > lv {
 			if log.failed {
 				slog.Info("new log", "err", true, "url", logURL(ap, log.date))
-				f := newFailure(ap, log)
-				for _, n := range notifiers {
-					n.notify(ctx, f)
-				}
+				queueFailure(ctx, newFailure(ap, log))
 			} else {
 				slog.Info("new log", "err", false, "url", logURL(ap, log.date))
 			}
 
-			if _, err := clients.db.ExecContext(ctx, "UPDATE packages SET last_visited = ? WHERE attr_path = ?", log.date, ap); err != nil {
+			if _, err := db.ExecContext(ctx, "UPDATE packages SET last_visited = ? WHERE attr_path = ?", log.date, ap); err != nil {
 				fatal(err)
 			}
 		} else {
@@ -340,41 +295,4 @@ func fetchLatestLogDate(ctx context.Context, url string) (string, error) {
 	}
 
 	return getDate(lurl), nil
-}
-
-// Decides what to do, based on the message content.
-func handleMessage(ctx context.Context, evt *event.Event) {
-	msg := evt.Content.AsMessage().Body
-	sender := evt.Sender.String()
-
-	slog.Debug("received msg", "msg", msg, "sender", sender)
-
-	if evt.Sender == clients.matrix.UserID {
-		slog.Debug("ignoring our own message", "msg", msg)
-
-		return
-	}
-
-	if regexes.Dangerous().MatchString(msg) {
-		slog.Info("received spammy query", "msg", msg, "sender", sender)
-		s := `Pattern returns too many results, please use a more specific selector.
-
-Type **help** for a list of allowed/forbidden patterns.`
-
-		if _, err := h.sender(ctx, s, id.RoomID(evt.RoomID)); err != nil {
-			slog.Error(err.Error())
-		}
-	} else if regexes.Subscribe().MatchString(msg) {
-		handleSubUnsub(ctx, msg, evt)
-	} else if regexes.Follow().MatchString(msg) {
-		handleFollowUnfollow(ctx, msg, evt)
-	} else if regexes.Subs().MatchString(msg) {
-		handleSubs(ctx, evt)
-	} else {
-		// anything else, so print help
-		if _, err := h.sender(ctx, helpText, evt.RoomID); err != nil {
-			slog.Error(err.Error())
-		}
-		slog.Debug("received help", "sender", sender)
-	}
 }

@@ -5,16 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/id"
 )
 
 // setFlag sets a flag for the duration of a test.
@@ -37,12 +37,11 @@ func stubLogs(latest func(ap string) buildLog) {
 		dateFetcher: func(ctx context.Context, url string) (string, error) {
 			return latest(attrPath(url)).date, nil
 		},
-		sender: testSender,
 	}
 }
 
 func appriseSubs() (aps []string) {
-	rows, err := clients.db.Query("SELECT attr_path FROM subscriptions WHERE roomid = ? ORDER BY attr_path", appriseRoomID)
+	rows, err := db.Query("SELECT attr_path FROM subscriptions ORDER BY attr_path")
 	if err != nil {
 		panic(err)
 	}
@@ -71,30 +70,21 @@ func TestAppriseNotifier(t *testing.T) {
 	}
 	stubLogs(func(ap string) buildLog { return logs[ap] })
 
-	var matrixSent []string
-	h.sender = func(ctx context.Context, text string, room id.RoomID) (*mautrix.RespSendEvent, error) {
-		matrixSent = append(matrixSent, room.String())
-		return nil, nil
-	}
-
 	var sent []string
 	var sendErr error
-	useNotifiers(t, matrixNotifier{}, appriseNotifier{send: func(title, body string) error {
+	n := appriseNotifier{send: func(title, body string) error {
 		sent = append(sent, title+"\n"+body)
 		return sendErr
-	}})
+	}}
 
 	addPackages("foo", "bar", "baz")
 	setFlag(t, apprisePackages, "foo, bar")
 	syncAppriseSubs(ctx)
-	// Only subscribed to via Matrix
-	sub("baz")
 
 	run := func() {
 		sent = nil
-		matrixSent = nil
 		updateSubs(ctx)
-		flushNotifiers(ctx)
+		n.flush(ctx)
 	}
 
 	body, err := os.ReadFile("testdata/logs/build-failure.txt")
@@ -133,17 +123,6 @@ func TestAppriseNotifier(t *testing.T) {
 		}
 		if strings.Contains(sent[0], "baz") {
 			t.Errorf("should not have been notified about baz: %s", sent[0])
-		}
-	})
-
-	t.Run("matrix is not notified about apprise subscriptions", func(t *testing.T) {
-		logs["foo"] = buildLog{date: "2000-01-03", failed: true}
-		logs["baz"] = buildLog{date: "2000-01-03", failed: true}
-
-		run()
-
-		if expected := []string{evt.RoomID.String()}; !slices.Equal(matrixSent, expected) {
-			t.Errorf("expected: %q; got: %q", expected, matrixSent)
 		}
 	})
 
@@ -218,14 +197,14 @@ func TestAppriseDigest(t *testing.T) {
 	}
 
 	setAge := func(ap string, age time.Duration) {
-		if _, err := clients.db.Exec("UPDATE apprise_queue SET queued_at = ? WHERE attr_path = ?", time.Now().Add(-age).Unix(), ap); err != nil {
+		if _, err := db.Exec("UPDATE apprise_queue SET queued_at = ? WHERE attr_path = ?", time.Now().Add(-age).Unix(), ap); err != nil {
 			panic(err)
 		}
 	}
 
-	n.notify(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+	queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
 	setAge("foo", 6*24*time.Hour)
-	n.notify(ctx, failure{attrPath: "bar", date: "2000-01-02"})
+	queueFailure(ctx, failure{attrPath: "bar", date: "2000-01-02"})
 	n.flush(ctx)
 
 	if len(sent) != 0 {
@@ -249,7 +228,6 @@ func TestSyncAppriseSubs(t *testing.T) {
 	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
 
 	addPackages("btrbk", "diceware", "python3Packages.foo", "bar", "baz")
-	sub("baz")
 
 	// NOTE: each of these steps depends on the previous ones.
 	steps := []struct {
@@ -294,10 +272,6 @@ func TestSyncAppriseSubs(t *testing.T) {
 				t.Errorf("expected: %q; got: %q", s.expected, got)
 			}
 		})
-	}
-
-	if exists, _ := checkIfSubExists(ctx, "baz", evt.RoomID.String()); !exists {
-		t.Error("Matrix subscription should not have been removed")
 	}
 }
 
@@ -345,6 +319,38 @@ func TestAppriseEmail(t *testing.T) {
 				t.Errorf("expected: %q; got: %q", expected, got)
 			}
 		})
+	}
+}
+
+func TestAppriseMatrix(t *testing.T) {
+	type request struct{ method, path, authorization, body string }
+	var requests []request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests = append(requests, request{r.Method, r.URL.Path, r.Header.Get("Authorization"), string(body)})
+		fmt.Fprint(w, `{"user_id": "@bot:example.org", "room_id": "!room:example.org", "event_id": "$event"}`)
+	}))
+	defer srv.Close()
+
+	send, err := newAppriseSender(fmt.Sprintf("matrix://t0ken@%s/%%21room:example.org", strings.TrimPrefix(srv.URL, "http://")))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := send("nixpkgs-update failed for foo", "Package: foo"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	last := requests[len(requests)-1]
+	if last.method != http.MethodPut || !strings.Contains(last.path, "/rooms/!room:example.org/send/m.room.message/") {
+		t.Errorf("message not sent to the room: %s %s", last.method, last.path)
+	}
+	if last.authorization != "Bearer t0ken" {
+		t.Errorf("wrong token: %q", last.authorization)
+	}
+	for _, s := range []string{"nixpkgs-update failed for foo", "Package: foo"} {
+		if !strings.Contains(last.body, s) {
+			t.Errorf("expected %q in: %s", s, last.body)
+		}
 	}
 }
 
@@ -439,7 +445,7 @@ func TestSendingFailureIsLoggedWithoutCredentials(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	n := appriseNotifier{send: send}
-	n.notify(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+	queueFailure(ctx, failure{attrPath: "foo", date: "2000-01-02"})
 	n.flush(ctx)
 
 	if !strings.Contains(logged.String(), "could not send notification") {
@@ -469,7 +475,7 @@ func TestSetupApprise(t *testing.T) {
 		enabled  bool
 		err      string
 	}{
-		{name: "not configured"},
+		{name: "not configured", err: "no Apprise URL"},
 		{name: "environment", env: url, packages: "foo", enabled: true},
 		{name: "file", file: file(url + "\n"), packages: "foo", enabled: true},
 		{name: "file takes precedence", file: file("invalid"), env: url, packages: "foo", err: "invalid Apprise URL"},
@@ -487,7 +493,7 @@ func TestSetupApprise(t *testing.T) {
 
 			n, err := setupApprise()
 
-			if enabled := n != nil; enabled != v.enabled {
+			if enabled := n.send != nil; enabled != v.enabled {
 				t.Errorf("expected: %v; got: %v", v.enabled, enabled)
 			}
 			if (err == nil) != (v.err == "") || (err != nil && !strings.Contains(err.Error(), v.err)) {
@@ -515,7 +521,6 @@ func TestDryRunApprise(t *testing.T) {
 	prevH := h
 	t.Cleanup(func() { h = prevH })
 	h.logFetcher = fetchLatestLog
-	useNotifiers(t)
 
 	serveLogs(t, map[string]string{
 		"/":                   `<a href="../">../</a> <a href="foo/">foo/</a> <a href="bar/">bar/</a>`,

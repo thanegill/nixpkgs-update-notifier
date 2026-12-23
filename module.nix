@@ -8,25 +8,13 @@
   options = {
     services.nixpkgs-update-notifier = {
       enable = lib.mkEnableOption "nixpkgs-update-notifier";
-      username = lib.mkOption {
-        description = "Matrix bot username. If null, the bot does not connect to Matrix.";
-        type = with lib.types; nullOr str;
-        default = null;
-      };
-      passwordFile = lib.mkOption {
-        description = "Environment file that sets NIXPKGS_UPDATE_NOTIFIER_PASSWORD to the password of the Matrix bot.";
-        type = with lib.types; nullOr path;
-        default = null;
-      };
       apprise = lib.mkOption {
-        description = "Notifications via Apprise, e.g. by email";
-        default = { };
+        description = "Notifications via Apprise, e.g. by email or to a Matrix room";
         type = lib.types.submodule {
           options = {
             urlFile = lib.mkOption {
               description = "File with the Apprise URL to send notifications to. It is read by systemd, so it can be owned by root.";
-              type = with lib.types; nullOr path;
-              default = null;
+              type = lib.types.path;
             };
             follow = lib.mkOption {
               description = "GitHub handle of the maintainer whose packages to send notifications for.";
@@ -116,16 +104,8 @@
     lib.mkIf cfg.enable {
       assertions = [
         {
-          assertion = cfg.username != null || cfg.apprise.urlFile != null;
-          message = "services.nixpkgs-update-notifier: set username, apprise.urlFile, or both.";
-        }
-        {
-          assertion = cfg.username != null -> cfg.passwordFile != null;
-          message = "services.nixpkgs-update-notifier: username requires passwordFile.";
-        }
-        {
-          assertion = cfg.apprise.urlFile != null -> cfg.apprise.follow != null || cfg.apprise.packages != [ ];
-          message = "services.nixpkgs-update-notifier: apprise.urlFile requires apprise.follow or apprise.packages.";
+          assertion = cfg.apprise.follow != null || cfg.apprise.packages != [ ];
+          message = "services.nixpkgs-update-notifier: set apprise.follow, apprise.packages, or both.";
         }
       ];
 
@@ -148,12 +128,10 @@
 
           # emitted by `fatal`
           RestartPreventExitStatus = [ 100 ];
-          EnvironmentFile = lib.mkIf (cfg.passwordFile != null) cfg.passwordFile;
-          LoadCredential = lib.mkIf (cfg.apprise.urlFile != null) "apprise-url:${cfg.apprise.urlFile}";
+          LoadCredential = "apprise-url:${cfg.apprise.urlFile}";
           ExecStart = toString [
             (lib.getExe pkgs.nixpkgs-update-notifier)
-            (lib.optionalString (cfg.username != null) "-matrix.username ${cfg.username}")
-            (lib.optionalString (cfg.apprise.urlFile != null) "-apprise.url-file %d/apprise-url")
+            "-apprise.url-file %d/apprise-url"
             (lib.optionalString (cfg.apprise.follow != null) "-apprise.follow ${cfg.apprise.follow}")
             (lib.optionalString (cfg.apprise.packages != [ ]) "-apprise.packages ${lib.concatStringsSep "," cfg.apprise.packages}")
             (lib.optionalString (cfg.apprise.digest != null) "-apprise.digest ${cfg.apprise.digest}")

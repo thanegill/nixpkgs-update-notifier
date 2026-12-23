@@ -19,7 +19,7 @@ pkgs.buildGo127Module rec {
       ];
     };
 
-  vendorHash = "sha256-5wsUqVg0gKyginrUdG4ItgR4buwbj+TcZ3qCQ++4azE=";
+  vendorHash = "sha256-jBIjG4nMkcogjZ2YOtmBiEmrYO/2MXdWYW+EdEXZ4nE=";
 
   # The tests start servers on localhost.
   __darwinAllowLocalNetworking = true;

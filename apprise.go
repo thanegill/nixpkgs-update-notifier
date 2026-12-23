@@ -27,9 +27,6 @@ var appriseTest = flag.Bool("apprise.test", false, "Send a test notification to 
 
 const appriseURLEnvVar = "NIXPKGS_UPDATE_NOTIFIER_APPRISE_URL"
 
-// Stands in for the room and the sender in the subscriptions table. Matrix room IDs start with "!".
-const appriseRoomID = "apprise"
-
 // appriseNotifier sends all failures found in a run as one message.
 //
 // Failures are queued in the DB until they have been sent, so that they are not lost when sending fails.
@@ -39,14 +36,8 @@ type appriseNotifier struct {
 	digest time.Duration
 }
 
-func (appriseNotifier) notify(ctx context.Context, f failure) {
-	if exists, err := checkIfSubExists(ctx, f.attrPath, appriseRoomID); err != nil {
-		fatal(err)
-	} else if !exists {
-		return
-	}
-
-	if _, err := clients.db.ExecContext(ctx, `
+func queueFailure(ctx context.Context, f failure) {
+	if _, err := db.ExecContext(ctx, `
     INSERT OR IGNORE INTO apprise_queue(attr_path, log_date, url, version, excerpt, queued_at)
     VALUES (?, ?, ?, ?, ?, ?)`, f.attrPath, f.date, f.url, f.version, f.excerpt, time.Now().Unix()); err != nil {
 		fatal(err)
@@ -77,14 +68,14 @@ func (n appriseNotifier) flush(ctx context.Context) {
 		return
 	}
 
-	if _, err := clients.db.ExecContext(ctx, "DELETE FROM apprise_queue"); err != nil {
+	if _, err := db.ExecContext(ctx, "DELETE FROM apprise_queue"); err != nil {
 		fatal(err)
 	}
 }
 
 // queuedFailures also returns when the oldest one was queued.
 func queuedFailures(ctx context.Context) (fs []failure, oldest time.Time, err error) {
-	rows, err := clients.db.QueryContext(ctx, "SELECT attr_path, log_date, url, version, excerpt, queued_at FROM apprise_queue ORDER BY attr_path, log_date")
+	rows, err := db.QueryContext(ctx, "SELECT attr_path, log_date, url, version, excerpt, queued_at FROM apprise_queue ORDER BY attr_path, log_date")
 	if err != nil {
 		return nil, oldest, err
 	}
@@ -123,9 +114,9 @@ func formatFailures(fs []failure) (title, body string) {
 	return title, b.String()
 }
 
-// syncAppriseSubs makes the Apprise subscriptions match the configuration.
+// syncAppriseSubs makes the subscriptions match the configuration.
 //
-// Like all subscriptions, new ones start from the latest log, so failures that predate them are not sent.
+// New subscriptions start from the latest log, so failures that predate them are not sent.
 func syncAppriseSubs(ctx context.Context) {
 	var aps []string
 	for ap := range strings.SplitSeq(*apprisePackages, ",") {
@@ -151,27 +142,30 @@ func syncAppriseSubs(ctx context.Context) {
 	}
 
 	for _, ap := range aps {
-		err := subscribe(ctx, ap, appriseRoomID, appriseRoomID)
-		if _, exists := errors.AsType[existingSubscriptionError](err); exists {
+		if exists, err := isSubscribed(ctx, ap); err != nil {
+			fatal(err)
+		} else if exists {
 			continue
-		} else if err != nil {
+		}
+
+		if err := subscribe(ctx, ap); err != nil {
 			slog.Warn("could not subscribe to package", "ap", ap, "err", err)
 
 			continue
 		}
 
-		slog.Info("added sub", "ap", ap, "sender", appriseRoomID)
+		slog.Info("added sub", "ap", ap)
 	}
 }
 
 func unsubscribeAppriseExcept(ctx context.Context, aps []string) {
-	args := []any{appriseRoomID}
+	var args []any
 	for _, ap := range aps {
 		args = append(args, ap)
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(aps)), ",")
 
-	if _, err := clients.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM subscriptions WHERE roomid = ? AND attr_path NOT IN (%s)", placeholders), args...); err != nil {
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("DELETE FROM subscriptions WHERE attr_path NOT IN (%s)", placeholders), args...); err != nil {
 		fatal(err)
 	}
 }
@@ -250,28 +244,21 @@ func redactAppriseError(err error, rawURL string) error {
 	return errors.New(msg)
 }
 
-// setupApprise returns nil if Apprise is not configured.
-func setupApprise() (notifier, error) {
+func setupApprise() (n appriseNotifier, err error) {
 	rawURL, err := readAppriseURL()
 	if err != nil {
-		return nil, err
+		return n, err
 	}
-
-	hasPackages := *appriseFollow != "" || *apprisePackages != ""
 	if rawURL == "" {
-		if hasPackages || *appriseTest {
-			return nil, fmt.Errorf("no Apprise URL: set -apprise.url-file or %s", appriseURLEnvVar)
-		}
-
-		return nil, nil
+		return n, fmt.Errorf("no Apprise URL: set -apprise.url-file or %s", appriseURLEnvVar)
 	}
-	if !hasPackages && !*appriseTest {
-		return nil, errors.New("no packages to send Apprise notifications for: set -apprise.follow or -apprise.packages")
+	if *appriseFollow == "" && *apprisePackages == "" && !*appriseTest {
+		return n, errors.New("no packages to send notifications for: set -apprise.follow or -apprise.packages")
 	}
 
 	send, err := newAppriseSender(rawURL)
 	if err != nil {
-		return nil, err
+		return n, err
 	}
 
 	return appriseNotifier{send: send, digest: *appriseDigest}, nil
@@ -283,7 +270,7 @@ func sendAppriseTest() error {
 		return err
 	}
 
-	return n.(appriseNotifier).send("nixpkgs-update-notifier test", "Notifications from nixpkgs-update-notifier are working.")
+	return n.send("nixpkgs-update-notifier test", "Notifications from nixpkgs-update-notifier are working.")
 }
 
 // dryRunApprise writes the notification for all packages that are currently failing to w.
@@ -295,17 +282,17 @@ func dryRunApprise(ctx context.Context, w io.Writer) error {
 	if err := setupDB(ctx, ":memory:"); err != nil {
 		return err
 	}
-	defer clients.db.Close()
+	defer db.Close()
 
 	// Older than any log, so that the latest one counts as new.
 	h.dateFetcher = func(context.Context, string) (string, error) { return "", nil }
 
 	sent := false
-	notifiers = []notifier{appriseNotifier{send: func(title, body string) error {
+	n := appriseNotifier{send: func(title, body string) error {
 		sent = true
 		_, err := fmt.Fprintf(w, "Subject: %s\n\n%s", title, body)
 		return err
-	}}}
+	}}
 
 	storeAttrPaths(ctx, *mainURL)
 	if *appriseFollow != "" {
@@ -313,7 +300,7 @@ func dryRunApprise(ctx context.Context, w io.Writer) error {
 	}
 	syncAppriseSubs(ctx)
 	updateSubs(ctx)
-	flushNotifiers(ctx)
+	n.flush(ctx)
 
 	if !sent {
 		fmt.Fprintln(w, "No failures")

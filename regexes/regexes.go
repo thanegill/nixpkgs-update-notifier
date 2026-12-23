@@ -3,27 +3,6 @@ package regexes
 
 import "regexp"
 
-// These regexps are for matching against user input. They tolerate surrounding
-// and inter-token whitespace (spaces, tabs, newlines) so callers can match
-// against the raw message body without normalizing it first.
-//
-// We want to avoid stuff like the following, because it leads us to spam the nix-community.org server.
-// - sub *
-// - sub pythonPackages.*
-//
-// Unsubbing with the same queries is OK, because it it has different semantics and doesn't spam upstream.
-//
-// Invariant: dangerous MUST use exactly the same whitespace handling as
-// subscribe. Otherwise a whitespace-padded input (e.g. "sub   *") could match
-// subscribe while slipping past the dangerous guard, triggering a wildcard
-// subscription.
-var (
-	dangerous = regexp.MustCompile(`^\s*(?i:sub)\s+(?:[*?]+|\w+\.\*)\s*$`)
-	subscribe = regexp.MustCompile(`^\s*(?i:(un)?sub)\s+([\w_?*.-]+)\s*$`)
-	follow    = regexp.MustCompile(`^\s*(?i:(un)?follow)\s+([\w-]+)\s*$`)
-	subs      = regexp.MustCompile(`^\s*(?i:subs)\s*$`)
-)
-
 // These two regexps are for parsing logs.
 // - "error: " is a nix build error
 // - "ExitFailure" is a nixpkgs-update error
@@ -32,22 +11,6 @@ var (
 	error  = regexp.MustCompile(`^error:|ExitFailure|failed with`)
 	ignore = regexp.MustCompile(`^~.*|^\.\.`)
 )
-
-func Dangerous() *regexp.Regexp {
-	return dangerous
-}
-
-func Subscribe() *regexp.Regexp {
-	return subscribe
-}
-
-func Follow() *regexp.Regexp {
-	return follow
-}
-
-func Subs() *regexp.Regexp {
-	return subs
-}
 
 func Error() *regexp.Regexp {
 	return error

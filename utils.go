@@ -11,39 +11,9 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
-	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/event"
-	"maunium.net/go/mautrix/format"
-	"maunium.net/go/mautrix/id"
 )
 
 const restartExitCode = 100
-
-const helpText = `Welcome to the nixpkgs-update-notifier bot!
-
-These are the available commands:
-
-- **sub foo**: subscribe to package <code>foo</code>
-- **unsub foo**: unsubscribe from package <code>foo</code>
-- **follow foo**: subscribe to all packages maintained by GitHub handle <code>foo</code>
-- **unfollow foo**: unsubscribe to all packages maintained by GitHub handle <code>foo</code>
-- **subs**: list subscriptions
-- **help**: show this help message
-
-You can use the <code>*</code> and <code>?</code> globs in queries. Things you can do:
-
-- <code>sub python31?Packages.acme</code>
-- <code>sub *.acme</code>
-
-Things you cannot do:
-
-- <code>sub *</code>
-- <code>sub ?</code>
-- <code>sub foo.*</code>
-- <code>follow *</code>
-
-The code for the bot is [here](https://github.com/asymmetric/nixpkgs-update-notifier).
-`
 
 type HTTPError struct {
 	StatusCode int
@@ -73,7 +43,7 @@ func makeRequest(ctx context.Context, url string) ([]byte, error) {
 		return nil, err
 	}
 
-	resp, err := clients.http.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		panic(err)
 	}
@@ -92,11 +62,6 @@ func makeRequest(ctx context.Context, url string) ([]byte, error) {
 	}
 
 	return body, nil
-}
-
-func sendMarkdown(ctx context.Context, text string, rid id.RoomID) (*mautrix.RespSendEvent, error) {
-	md := format.RenderMarkdown(text, true, true)
-	return clients.matrix.SendMessageEvent(ctx, rid, event.EventMessage, md)
 }
 
 // Given a log url, returns its date.
@@ -141,7 +106,7 @@ func fetchPackagesJSON(ctx context.Context) {
 	if packagesETag != "" {
 		req.Header.Set("If-None-Match", packagesETag)
 	}
-	resp, err := clients.http.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		panic(err)
 	}
@@ -162,19 +127,7 @@ func fetchPackagesJSON(ctx context.Context) {
 		panic(err)
 	}
 
-	// mIndex is read by findPackagesForHandle, so acquire lock before writing.
-	mu.Lock()
 	mIndex = idx
-	mu.Unlock()
 
 	slog.Info("package.json handling completed", "elapsed", time.Since(start), "handles", len(idx))
-}
-
-// formatPackageList formats a list of package names as markdown list items with backticks
-func formatPackageList(packages []string) []string {
-	formatted := make([]string, len(packages))
-	for i, pkg := range packages {
-		formatted[i] = fmt.Sprintf("- `%s`", pkg)
-	}
-	return formatted
 }

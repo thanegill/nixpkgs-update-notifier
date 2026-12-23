@@ -1,9 +1,5 @@
 CREATE TABLE IF NOT EXISTS subscriptions (
-  id INTEGER PRIMARY KEY,
-  roomid TEXT NOT NULL,
-  mxid TEXT NOT NULL,
-  attr_path TEXT NOT NULL REFERENCES packages(attr_path) ON DELETE CASCADE,
-  UNIQUE (attr_path,mxid,roomid)
+  attr_path TEXT PRIMARY KEY REFERENCES packages(attr_path) ON DELETE CASCADE
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS packages (
