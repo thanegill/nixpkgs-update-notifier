@@ -510,3 +510,36 @@ func TestSendAppriseTest(t *testing.T) {
 		t.Errorf("unexpected subject: %q", e.subject)
 	}
 }
+
+func TestDryRunApprise(t *testing.T) {
+	prevH := h
+	t.Cleanup(func() { h = prevH })
+	h.logFetcher = fetchLatestLog
+	useNotifiers(t)
+
+	serveLogs(t, map[string]string{
+		"/":                   `<a href="../">../</a> <a href="foo/">foo/</a> <a href="bar/">bar/</a>`,
+		"/foo":                `<a href="2000-01-01.log">2000-01-01.log</a>`,
+		"/foo/2000-01-01.log": "Received ExitFailure 1 when running\n",
+		"/bar":                `<a href="2000-01-01.log">2000-01-01.log</a>`,
+		"/bar/2000-01-01.log": "all good\n",
+	})
+	setFlag(t, apprisePackages, "foo,bar")
+
+	var out bytes.Buffer
+	if err := dryRunApprise(ctx, &out); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	expected := fmt.Sprintf(`Subject: nixpkgs-update failed for foo
+
+Package: foo
+Version: unknown
+Log: %s/foo/2000-01-01.log
+
+Received ExitFailure 1 when running
+`, *mainURL)
+	if out.String() != expected {
+		t.Errorf("expected: %s\ngot: %s", expected, out.String())
+	}
+}

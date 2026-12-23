@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ var appriseURLFile = flag.String("apprise.url-file", "", "File with the Apprise 
 var appriseFollow = flag.String("apprise.follow", "", "GitHub handle of the maintainer whose packages to send Apprise notifications for")
 var apprisePackages = flag.String("apprise.packages", "", "Comma-separated list of additional packages to send Apprise notifications for")
 var appriseDigest = flag.Duration("apprise.digest", 0, "Collect failures for this long before sending them as one Apprise notification, e.g. 168h (default: send after each check for errors)")
+var appriseDryRun = flag.Bool("apprise.dry-run", false, "Print a notification for all packages that are currently failing instead of sending it, and exit. Ignores the DB")
 var appriseTest = flag.Bool("apprise.test", false, "Send a test notification to the Apprise URL, and exit")
 
 const appriseURLEnvVar = "NIXPKGS_UPDATE_NOTIFIER_APPRISE_URL"
@@ -282,4 +284,40 @@ func sendAppriseTest() error {
 	}
 
 	return n.(appriseNotifier).send("nixpkgs-update-notifier test", "Notifications from nixpkgs-update-notifier are working.")
+}
+
+// dryRunApprise writes the notification for all packages that are currently failing to w.
+func dryRunApprise(ctx context.Context, w io.Writer) error {
+	if *appriseFollow == "" && *apprisePackages == "" {
+		return errors.New("no packages to check: set -apprise.follow or -apprise.packages")
+	}
+
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		return err
+	}
+	defer clients.db.Close()
+
+	// Older than any log, so that the latest one counts as new.
+	h.dateFetcher = func(context.Context, string) (string, error) { return "", nil }
+
+	sent := false
+	notifiers = []notifier{appriseNotifier{send: func(title, body string) error {
+		sent = true
+		_, err := fmt.Fprintf(w, "Subject: %s\n\n%s", title, body)
+		return err
+	}}}
+
+	storeAttrPaths(ctx, *mainURL)
+	if *appriseFollow != "" {
+		fetchPackagesJSON(ctx)
+	}
+	syncAppriseSubs(ctx)
+	updateSubs(ctx)
+	flushNotifiers(ctx)
+
+	if !sent {
+		fmt.Fprintln(w, "No failures")
+	}
+
+	return nil
 }

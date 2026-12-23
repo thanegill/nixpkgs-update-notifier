@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,13 @@ func main() {
 
 	if *appriseTest {
 		if err := sendAppriseTest(); err != nil {
+			fatal(err)
+		}
+
+		return
+	}
+	if *appriseDryRun {
+		if err := dryRunApprise(ctx, os.Stdout); err != nil {
 			fatal(err)
 		}
 
