@@ -106,7 +106,7 @@ func handleSub(ctx context.Context, pattern string, evt *event.Event) {
 
 	for _, ap := range aps {
 		// TODO: should we notify here already if the log has an error?
-		if err := subscribe(ctx, ap, evt); err != nil {
+		if err := subscribe(ctx, ap, evt.RoomID.String(), evt.Sender.String()); err != nil {
 			if esErr, ok := errors.AsType[existingSubscriptionError](err); ok {
 				if _, err := h.sender(ctx, esErr.Error(), evt.RoomID); err != nil {
 					slog.Error(err.Error())
@@ -282,7 +282,7 @@ func handleFollow(ctx context.Context, mps []string, evt *event.Event) {
 	})
 
 	for _, ap := range mps {
-		if err := subscribe(ctx, ap, evt); err != nil {
+		if err := subscribe(ctx, ap, evt.RoomID.String(), evt.Sender.String()); err != nil {
 			if _, ok := errors.AsType[existingSubscriptionError](err); ok {
 				slog.Debug("skipped already existing subscription", "ap", ap)
 
@@ -385,10 +385,10 @@ func findPackagesForHandle(ctx context.Context, handle string) ([]string, error)
 // - but the log predates the subscription, so we notified on a stale log
 //
 // NOTE: this invariant is also enforced via an SQL trigger.
-func subscribe(ctx context.Context, ap string, evt *event.Event) error {
+func subscribe(ctx context.Context, ap, roomID, sender string) error {
 	slog.Debug("subscribing", "attr_path", ap)
 
-	if exists, err := checkIfSubExists(ctx, ap, evt.RoomID.String()); err != nil {
+	if exists, err := checkIfSubExists(ctx, ap, roomID); err != nil {
 		return err
 	} else if exists {
 		return existingSubscriptionError(ap)
@@ -407,7 +407,7 @@ func subscribe(ctx context.Context, ap string, evt *event.Event) error {
 		return err
 	}
 
-	if _, err := clients.db.ExecContext(ctx, "INSERT INTO subscriptions(attr_path, roomid, mxid) VALUES (?, ?, ?)", ap, evt.RoomID, evt.Sender); err != nil {
+	if _, err := clients.db.ExecContext(ctx, "INSERT INTO subscriptions(attr_path, roomid, mxid) VALUES (?, ?, ?)", ap, roomID, sender); err != nil {
 		return err
 	}
 
