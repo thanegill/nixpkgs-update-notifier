@@ -359,7 +359,7 @@ func TestAppriseMatrix(t *testing.T) {
 // No matter what goes wrong, the credentials should not be in the error.
 func TestAppriseErrorsDoNotContainCredentials(t *testing.T) {
 	srv := startSMTPServer(t, false)
-	srv.authError = "wrong password: AHVzZXIAInMzY3IldA== or %22s3cr%25t"
+	srv.setAuthError("wrong password: AHVzZXIAInMzY3IldA== or %22s3cr%25t")
 
 	tt := []struct {
 		name     string

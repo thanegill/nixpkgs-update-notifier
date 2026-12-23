@@ -359,10 +359,10 @@ func TestQueueIsSentDuringOutage(t *testing.T) {
 	i := newInstance(t)
 	i.expect(0)
 	i.fail("foo")
-	i.mail.authError = "refused"
+	i.mail.setAuthError("refused")
 	i.expect(1)
 
-	i.mail.authError = ""
+	i.mail.setAuthError("")
 	for _, path := range []string{"/", "/foo", "/bar"} {
 		i.site.breakPage(path, 500)
 	}

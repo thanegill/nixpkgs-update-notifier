@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -32,6 +33,8 @@ type email struct {
 
 // smtpServer is a minimal SMTP server that supports PLAIN authentication, STARTTLS and implicit TLS.
 type smtpServer struct {
+	// Guards authError, which tests change while the server runs.
+	mu   sync.Mutex
 	addr string
 	// If set, authentication fails with this message.
 	authError string
@@ -83,6 +86,12 @@ func startSMTPServer(t *testing.T, implicitTLS bool) *smtpServer {
 	return s
 }
 
+func (s *smtpServer) setAuthError(message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authError = message
+}
+
 func (s *smtpServer) serve(conn net.Conn, encrypted bool) {
 	defer func() { conn.Close() }()
 
@@ -111,8 +120,11 @@ func (s *smtpServer) serve(conn net.Conn, encrypted bool) {
 			r = bufio.NewReader(conn)
 			e.tls = true
 		case "AUTH":
-			if s.authError != "" {
-				reply("535 " + s.authError)
+			s.mu.Lock()
+			authError := s.authError
+			s.mu.Unlock()
+			if authError != "" {
+				reply("535 " + authError)
 
 				continue
 			}
