@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/asymmetric/nixpkgs-update-notifier/regexes"
 	"github.com/unraid/apprise-go"
@@ -19,6 +20,7 @@ import (
 var appriseURLFile = flag.String("apprise.url-file", "", "File with the Apprise URL to send notifications to (default: read from the environment variable "+appriseURLEnvVar+")")
 var appriseFollow = flag.String("apprise.follow", "", "GitHub handle of the maintainer whose packages to send Apprise notifications for")
 var apprisePackages = flag.String("apprise.packages", "", "Comma-separated list of additional packages to send Apprise notifications for")
+var appriseDigest = flag.Duration("apprise.digest", 0, "Collect failures for this long before sending them as one Apprise notification, e.g. 168h (default: send after each check for errors)")
 var appriseTest = flag.Bool("apprise.test", false, "Send a test notification to the Apprise URL, and exit")
 
 const appriseURLEnvVar = "NIXPKGS_UPDATE_NOTIFIER_APPRISE_URL"
@@ -31,6 +33,8 @@ const appriseRoomID = "apprise"
 // Failures are queued in the DB until they have been sent, so that they are not lost when sending fails.
 type appriseNotifier struct {
 	send func(title, body string) error
+	// How long to collect failures before sending them.
+	digest time.Duration
 }
 
 func (appriseNotifier) notify(ctx context.Context, f failure) {
@@ -41,19 +45,26 @@ func (appriseNotifier) notify(ctx context.Context, f failure) {
 	}
 
 	if _, err := clients.db.ExecContext(ctx, `
-    INSERT OR IGNORE INTO apprise_queue(attr_path, log_date, url, version, excerpt)
-    VALUES (?, ?, ?, ?, ?)`, f.attrPath, f.date, f.url, f.version, f.excerpt); err != nil {
+    INSERT OR IGNORE INTO apprise_queue(attr_path, log_date, url, version, excerpt, queued_at)
+    VALUES (?, ?, ?, ?, ?, ?)`, f.attrPath, f.date, f.url, f.version, f.excerpt, time.Now().Unix()); err != nil {
 		fatal(err)
 	}
 }
 
 // If sending fails, the queue is left as is, to be retried on the next run.
 func (n appriseNotifier) flush(ctx context.Context) {
-	fs, err := queuedFailures(ctx)
+	fs, oldest, err := queuedFailures(ctx)
 	if err != nil {
 		fatal(err)
 	}
 	if len(fs) == 0 {
+		return
+	}
+
+	// Runs are not exactly spaced, so round to the nearest one. Otherwise a digest might be late by a whole run.
+	if age := time.Since(oldest); age < n.digest-*checkErrorsTickerOpt/2 {
+		slog.Info("collecting failures for digest", "failures", len(fs), "age", age)
+
 		return
 	}
 
@@ -69,22 +80,27 @@ func (n appriseNotifier) flush(ctx context.Context) {
 	}
 }
 
-func queuedFailures(ctx context.Context) (fs []failure, err error) {
-	rows, err := clients.db.QueryContext(ctx, "SELECT attr_path, log_date, url, version, excerpt FROM apprise_queue ORDER BY attr_path, log_date")
+// queuedFailures also returns when the oldest one was queued.
+func queuedFailures(ctx context.Context) (fs []failure, oldest time.Time, err error) {
+	rows, err := clients.db.QueryContext(ctx, "SELECT attr_path, log_date, url, version, excerpt, queued_at FROM apprise_queue ORDER BY attr_path, log_date")
 	if err != nil {
-		return nil, err
+		return nil, oldest, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
 		var f failure
-		if err := rows.Scan(&f.attrPath, &f.date, &f.url, &f.version, &f.excerpt); err != nil {
-			return nil, err
+		var queuedAt int64
+		if err := rows.Scan(&f.attrPath, &f.date, &f.url, &f.version, &f.excerpt, &queuedAt); err != nil {
+			return nil, oldest, err
 		}
 		fs = append(fs, f)
+		if t := time.Unix(queuedAt, 0); oldest.IsZero() || t.Before(oldest) {
+			oldest = t
+		}
 	}
 
-	return fs, rows.Err()
+	return fs, oldest, rows.Err()
 }
 
 func formatFailures(fs []failure) (title, body string) {
@@ -256,7 +272,7 @@ func setupApprise() (notifier, error) {
 		return nil, err
 	}
 
-	return appriseNotifier{send: send}, nil
+	return appriseNotifier{send: send, digest: *appriseDigest}, nil
 }
 
 func sendAppriseTest() error {

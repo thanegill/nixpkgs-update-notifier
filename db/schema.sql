@@ -25,5 +25,6 @@ CREATE TABLE IF NOT EXISTS apprise_queue (
   url TEXT NOT NULL,
   version TEXT NOT NULL,
   excerpt TEXT NOT NULL,
+  queued_at INTEGER NOT NULL, -- unix time
   PRIMARY KEY (attr_path, log_date)
 ) STRICT;

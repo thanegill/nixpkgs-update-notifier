@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/id"
@@ -194,6 +195,50 @@ func TestAppriseNotifier(t *testing.T) {
 			t.Errorf("expected no messages, got: %q", sent)
 		}
 	})
+}
+
+func TestAppriseDigest(t *testing.T) {
+	if err := setupDB(ctx, ":memory:"); err != nil {
+		panic(err)
+	}
+	stubLogs(func(string) buildLog { return buildLog{date: "2000-01-01"} })
+	setFlag(t, checkErrorsTickerOpt, 24*time.Hour)
+
+	addPackages("foo", "bar")
+	setFlag(t, apprisePackages, "foo,bar")
+	syncAppriseSubs(ctx)
+
+	var sent []string
+	n := appriseNotifier{
+		send: func(title, body string) error {
+			sent = append(sent, title)
+			return nil
+		},
+		digest: 7 * 24 * time.Hour,
+	}
+
+	setAge := func(ap string, age time.Duration) {
+		if _, err := clients.db.Exec("UPDATE apprise_queue SET queued_at = ? WHERE attr_path = ?", time.Now().Add(-age).Unix(), ap); err != nil {
+			panic(err)
+		}
+	}
+
+	n.notify(ctx, failure{attrPath: "foo", date: "2000-01-02"})
+	setAge("foo", 6*24*time.Hour)
+	n.notify(ctx, failure{attrPath: "bar", date: "2000-01-02"})
+	n.flush(ctx)
+
+	if len(sent) != 0 {
+		t.Errorf("digest sent too early: %q", sent)
+	}
+
+	// The seventh run after the failure was queued, a bit early
+	setAge("foo", 7*24*time.Hour-time.Minute)
+	n.flush(ctx)
+
+	if expected := []string{"nixpkgs-update: 2 failures"}; !slices.Equal(sent, expected) {
+		t.Errorf("expected: %q; got: %q", expected, sent)
+	}
 }
 
 func TestSyncAppriseSubs(t *testing.T) {
