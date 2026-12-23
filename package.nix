@@ -21,5 +21,8 @@ pkgs.buildGo127Module rec {
 
   vendorHash = "sha256-guctodo8VX6HZG4OYKXPSU6eaSXGrjrvkcgPkBVyirU=";
 
+  # The tests start servers on localhost.
+  __darwinAllowLocalNetworking = true;
+
   meta.mainProgram = pname;
 }
